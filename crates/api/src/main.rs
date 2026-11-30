@@ -52,8 +52,7 @@ fn init_tracer() -> Option<opentelemetry_sdk::trace::Tracer> {
         .tonic()
         .with_endpoint(endpoint);
     if !insecure {
-        tonic_exporter =
-            tonic_exporter.with_tls_config(tonic::transport::ClientTlsConfig::new());
+        tonic_exporter = tonic_exporter.with_tls_config(tonic::transport::ClientTlsConfig::new());
     }
 
     match opentelemetry_otlp::new_pipeline()

@@ -109,7 +109,11 @@ pub async fn mark_published(conn: &mut PgConnection, seqs: &[i64]) -> Result<(),
 /// `dead_letter_reason` keeps the decode error for audit. The predicates make
 /// this idempotent and stop it from resurrecting a row that was published
 /// between fetch and update.
-pub async fn mark_dead_lettered(pool: &PgPool, seq: i64, reason: &str) -> Result<(), TridentError> {
+pub async fn mark_dead_lettered(
+    conn: &mut PgConnection,
+    seq: i64,
+    reason: &str,
+) -> Result<(), TridentError> {
     sqlx::query(
         r#"
         UPDATE event_outbox
@@ -119,7 +123,7 @@ pub async fn mark_dead_lettered(pool: &PgPool, seq: i64, reason: &str) -> Result
     )
     .bind(seq)
     .bind(reason)
-    .execute(pool)
+    .execute(conn)
     .await
     .map_err(|e| TridentError::storage(anyhow::Error::new(e).context("mark_dead_lettered")))?;
 

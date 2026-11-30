@@ -23,6 +23,7 @@ type mockStatsDB struct {
 	eventsLast  *int64
 	pollMs      *int64
 	lastPollAt  *time.Time
+	lastLedgerT *time.Time
 	scanErr     error
 }
 
@@ -44,14 +45,15 @@ func (r *mockStatsRow) Scan(dest ...any) error {
 	if r.m.scanErr != nil {
 		return r.m.scanErr
 	}
-	if len(dest) != 5 {
-		return fmt.Errorf("expected 5 dest, got %d", len(dest))
+	if len(dest) != 6 {
+		return fmt.Errorf("expected 6 dest, got %d", len(dest))
 	}
 	*dest[0].(**int64) = r.m.lastLedger
 	*dest[1].(**int64) = r.m.eventsTotal
 	*dest[2].(**int64) = r.m.eventsLast
 	*dest[3].(**int64) = r.m.pollMs
 	*dest[4].(**time.Time) = r.m.lastPollAt
+	*dest[5].(**time.Time) = r.m.lastLedgerT
 	return nil
 }
 

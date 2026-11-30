@@ -130,8 +130,14 @@ impl OutboxRelay {
 
     /// Publish one bounded batch. Returns how many events reached Redis.
     pub async fn publish_pending(&mut self) -> Result<usize, TridentError> {
-        let records = outbox::fetch_unpublished(&self.db, self.config.batch_size).await?;
+        // The claimed rows stay locked until this transaction ends, so a second
+        // relay skips them instead of publishing them again (issue #740).
+        let mut tx = self.db.begin().await.map_err(|e| {
+            TridentError::storage(anyhow::Error::new(e).context("begin outbox transaction"))
+        })?;
+        let records = outbox::fetch_unpublished(&mut tx, self.config.batch_size).await?;
         if records.is_empty() {
+            drop(tx);
             self.report_backlog(0).await;
             return Ok(0);
         }
@@ -153,7 +159,7 @@ impl OutboxRelay {
                         "Undecodable outbox payload, dead-lettering"
                     );
                     if let Err(mark_err) =
-                        outbox::mark_dead_lettered(&self.db, record.seq, &e.to_string()).await
+                        outbox::mark_dead_lettered(&mut tx, record.seq, &e.to_string()).await
                     {
                         // Could not record the dead letter: stop the batch so the
                         // next pass retries it, but still mark what was already
@@ -198,7 +204,10 @@ impl OutboxRelay {
         }
 
         // Mark what actually reached Redis, even when the batch aborted early.
-        outbox::mark_published(&self.db, &published_seqs).await?;
+        outbox::mark_published(&mut tx, &published_seqs).await?;
+        tx.commit().await.map_err(|e| {
+            TridentError::storage(anyhow::Error::new(e).context("commit outbox transaction"))
+        })?;
         self.report_backlog(published_seqs.len() as i64).await;
 
         match failure {

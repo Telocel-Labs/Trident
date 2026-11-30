@@ -37,7 +37,8 @@ type streamRedisClient interface {
 
 // eventStreamGapEvent is the documented SSE event sent when a requested
 // Last-Event-ID is older than the stream retention window.
-const eventStreamGapEvent = `event: gap\ndata: {"message":"requested Last-Event-ID is outside the retention window; resuming from oldest available"}\n\n`
+const eventStreamGapEvent = "event: gap\n" +
+	`data: {"message":"requested Last-Event-ID is outside the retention window; resuming from oldest available"}` + "\n\n"
 
 // Stream returns an SSE handler that forwards new Redis Stream events for one
 // contract. All connections share one blocking XREAD (see streamFanout), so
@@ -90,27 +91,16 @@ func Stream(rdb streamRedisClient) http.HandlerFunc {
 
 		// Honour Last-Event-ID for resumption (issue #235).
 		replayFrom := ""
+		gap := false
 		if lastEventID := r.Header.Get("Last-Event-ID"); lastEventID != "" {
 			// Verify the requested id exists in the stream. If not, emit a gap
 			// signal and resume from the oldest available.
 			msgs, lookupErr := rdb.XRevRangeN(r.Context(), eventStreamKey, lastEventID, lastEventID, 1).Result()
 			if lookupErr != nil || len(msgs) == 0 {
-				if _, writeErr := fmt.Fprint(w, eventStreamGapEvent); writeErr != nil {
-					slog.Warn("sse: write failed, disconnecting slow consumer", "contractId", contractID, "err", writeErr)
-					return
-				}
-				_ = rc.Flush()
-
-				oldest, err := earliestStreamID(r.Context(), rdb)
-				if err != nil {
-					if r.Context().Err() != nil {
-						return
-					}
-					slog.Error("sse: failed to read earliest stream id", "err", err)
-					httputil.WriteErrorCtx(r.Context(), w, http.StatusServiceUnavailable, httputil.UNAVAILABLE, "event stream is unavailable")
-					return
-				}
-				replayFrom = oldest
+				gap = true
+				// XREAD is exclusive of its start id, so "0-0" replays every
+				// entry still retained, including the oldest.
+				replayFrom = "0-0"
 			} else {
 				replayFrom = lastEventID
 			}
@@ -125,6 +115,14 @@ func Stream(rdb streamRedisClient) http.HandlerFunc {
 		if err := rc.Flush(); err != nil {
 			slog.Warn("sse: response writer cannot flush", "err", err)
 			return
+		}
+
+		if gap {
+			if _, err := fmt.Fprint(w, eventStreamGapEvent); err != nil {
+				slog.Warn("sse: write failed, disconnecting slow consumer", "contractId", contractID, "err", err)
+				return
+			}
+			_ = rc.Flush()
 		}
 
 		topic0 := q.Get("topic0")
@@ -221,20 +219,6 @@ func Stream(rdb streamRedisClient) http.HandlerFunc {
 
 func latestStreamID(ctx context.Context, rdb streamRedisClient) (string, error) {
 	messages, err := rdb.XRevRangeN(ctx, eventStreamKey, "+", "-", 1).Result()
-	if err != nil {
-		return "", err
-	}
-	if len(messages) == 0 {
-		return "0-0", nil
-	}
-	return messages[0].ID, nil
-}
-
-func earliestStreamID(ctx context.Context, rdb streamRedisClient) (string, error) {
-	// XRange with start "-" and stop "+" returns messages in ascending order.
-	// Limit 1 gives us the oldest message in the stream.
-	cmd := rdb.XRevRangeN(ctx, eventStreamKey, "+", "-", 1)
-	messages, err := cmd.Result()
 	if err != nil {
 		return "", err
 	}

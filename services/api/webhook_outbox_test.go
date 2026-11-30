@@ -179,6 +179,7 @@ func TestLoadWebhookRetryConfigEnv(t *testing.T) {
 }
 
 func TestProcessOutboxItemSuccessCompletes(t *testing.T) {
+	allowLoopbackWebhookTargets(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 	defer srv.Close()
 	store := newFakeOutboxStore(webhookSubscription{ID: "s1", Secret: "x", TargetURL: srv.URL})
@@ -192,6 +193,7 @@ func TestProcessOutboxItemSuccessCompletes(t *testing.T) {
 }
 
 func TestProcessOutboxItemFailureReschedulesWithBackoff(t *testing.T) {
+	allowLoopbackWebhookTargets(t)
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
@@ -262,6 +264,7 @@ func TestProcessOutboxItemPausedSubscriptionIsNotDelivered(t *testing.T) {
 // A subscriber returning 500 slowly must not delay a healthy subscriber:
 // each delivery runs independently in the worker pool (issue #747).
 func TestFailingEndpointDoesNotBlockHealthySubscriber(t *testing.T) {
+	allowLoopbackWebhookTargets(t)
 	release := make(chan struct{})
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		<-release

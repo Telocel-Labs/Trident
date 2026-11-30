@@ -186,9 +186,10 @@ async fn run_partition_check(min_headroom_ledgers: i64) -> Result<(), Box<dyn st
     let db = sqlx::PgPool::connect(&cfg.database_url).await?;
 
     let ranges = db::named_partition_ranges(&db).await?;
-    let highest_upper = ranges.iter().map(|&(_, hi)| hi).max().ok_or_else(|| {
-        "no named soroban_events partitions found — only the DEFAULT catch-all exists"
-    })?;
+    let highest_upper =
+        ranges.iter().map(|&(_, hi)| hi).max().ok_or(
+            "no named soroban_events partitions found — only the DEFAULT catch-all exists",
+        )?;
 
     let rpc = rpc::RpcClient::with_endpoints(
         cfg.stellar_rpc_urls.clone(),
@@ -296,8 +297,7 @@ fn init_tracer() -> Option<opentelemetry_sdk::trace::Tracer> {
         .tonic()
         .with_endpoint(endpoint);
     if !insecure {
-        tonic_exporter =
-            tonic_exporter.with_tls_config(tonic::transport::ClientTlsConfig::new());
+        tonic_exporter = tonic_exporter.with_tls_config(tonic::transport::ClientTlsConfig::new());
     }
 
     match opentelemetry_otlp::new_pipeline()

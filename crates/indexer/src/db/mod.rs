@@ -703,35 +703,6 @@ pub async fn load_contract_specs(
         .collect())
 }
 
-/// Latest persisted value for a single contract-storage key, if any (issue
-/// #270). Used to detect whether a freshly observed value has changed before
-/// writing a new snapshot row.
-pub async fn get_latest_storage_value(
-    pool: &PgPool,
-    contract_id: &str,
-    network: &str,
-    storage_key: &str,
-) -> Result<Option<serde_json::Value>, TridentError> {
-    let row: Option<(Option<serde_json::Value>,)> = sqlx::query_as(
-        r#"
-        SELECT value_json FROM contract_storage_snapshots
-        WHERE contract_id = $1 AND network = $2 AND storage_key = $3
-        ORDER BY ledger_sequence DESC
-        LIMIT 1
-        "#,
-    )
-    .bind(contract_id)
-    .bind(network)
-    .bind(storage_key)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| {
-        TridentError::storage(anyhow::Error::new(e).context("get_latest_storage_value"))
-    })?;
-
-    Ok(row.and_then(|(v,)| v))
-}
-
 /// Fetch the latest storage value for multiple keys in a single query (issue #724).
 pub async fn get_latest_storage_values(
     pool: &PgPool,
@@ -4162,7 +4133,9 @@ mod tests {
             .await
             .unwrap();
 
-        let pending = list_pending_failed_events(&pool, "testnet", 1000).await.unwrap();
+        let pending = list_pending_failed_events(&pool, "testnet", 1000)
+            .await
+            .unwrap();
         assert!(
             pending.iter().any(|row| row.id == id.0),
             "freshly dead-lettered row must be listed as pending"
@@ -4171,7 +4144,9 @@ mod tests {
         let outcome = replay_failed_event(&pool, id.0, "testnet").await.unwrap();
         assert_eq!(outcome, ReplayOutcome::Replayed);
 
-        let pending_after = list_pending_failed_events(&pool, "testnet", 1000).await.unwrap();
+        let pending_after = list_pending_failed_events(&pool, "testnet", 1000)
+            .await
+            .unwrap();
         assert!(
             !pending_after.iter().any(|row| row.id == id.0),
             "replayed row must no longer be listed as pending"

@@ -609,11 +609,11 @@ func TestTierCache_LookupErrorIsNotCached(t *testing.T) {
 
 func TestTierCache_LookupErrorKeepsPreviousKnownTier(t *testing.T) {
 	tc := NewTierCache()
-	tc.set(hashKey("k"), "pro")
+	tc.set(sha256KeyHash("k"), "pro")
 	tc.mu.Lock()
-	e := tc.entries[hashKey("k")]
+	e := tc.entries[sha256KeyHash("k")]
 	e.exp = time.Now().Add(-time.Second)
-	tc.entries[hashKey("k")] = e
+	tc.entries[sha256KeyHash("k")] = e
 	tc.mu.Unlock()
 
 	got := tc.resolve(context.Background(), "k", &mockTierDB{err: context.DeadlineExceeded})

@@ -368,7 +368,7 @@ func main() {
 	if pool != nil {
 		rlDB = pool
 	}
-	rlCfg := middleware.RateLimitConfig{Redis: redisClient, DB: rlDB, Cache: tierCache}
+	rlCfg := middleware.RateLimitConfig{Redis: redisClient, DB: rlDB, Cache: tierCache, Quotas: middleware.DefaultQuotas()}
 
 	// DB-backed auth middleware with Redis caching and env-var fallback.
 	var authDB middleware.DBAuthConfig
@@ -762,15 +762,15 @@ func startRetentionJob(ctx context.Context, pool *pgxpool.Pool) {
 		// Run once at startup, then on ticker.
 		run()
 
-	for {
-		select {
-		case <-ctx.Done():
-			// Don't run on exit with locks
-			return
-		case <-ticker.C:
-			run()
+		for {
+			select {
+			case <-ctx.Done():
+				// Don't run on exit with locks
+				return
+			case <-ticker.C:
+				run()
+			}
 		}
-	}
 	}()
 }
 

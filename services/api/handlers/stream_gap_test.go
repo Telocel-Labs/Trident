@@ -61,7 +61,7 @@ func TestStream_GapEventThenOldestRetainedEvents(t *testing.T) {
 		id, err := rdb.XAdd(ctx, &redis.XAddArgs{
 			Stream: "trident:events",
 			ID:     fmt.Sprintf("%d-0", i),
-			Values: map[string]any{"contract_id": contractID, "topics": `["t"]`, "n": i},
+			Values: map[string]any{"contract_id": contractID, "network": "testnet", "topics": `["t"]`, "n": i},
 		}).Result()
 		if err != nil {
 			t.Fatalf("xadd: %v", err)

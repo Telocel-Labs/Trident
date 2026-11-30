@@ -169,12 +169,7 @@ async fn handle_conn(
                 let (code, phrase, body) = dead_letter_summary(&db, &network).await;
                 (code, phrase, "application/json", body)
             }
-            Some(_) => (
-                401,
-                "Unauthorized",
-                "text/plain",
-                "unauthorized\n".into(),
-            ),
+            Some(_) => (401, "Unauthorized", "text/plain", "unauthorized\n".into()),
         },
         _ => (404, "Not Found", "text/plain", "not found\n".into()),
     };

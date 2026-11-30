@@ -1084,12 +1084,7 @@ impl Streamer {
                             let errmsg = errmsg.clone();
                             async move {
                                 db::insert_parse_error(
-                                    &db,
-                                    &network,
-                                    ledger_seq,
-                                    event_idx,
-                                    &payload,
-                                    &errmsg,
+                                    &db, &network, ledger_seq, event_idx, &payload, &errmsg,
                                 )
                                 .await
                             }
@@ -1119,7 +1114,8 @@ impl Streamer {
             // operator replay (which shrinks the queue out-of-band) is
             // reflected without restarting the indexer. Best-effort: the
             // gauge is observability, not control flow.
-            if let Ok(depth) = db::count_pending_failed_events(&self.db, &self.config.network).await {
+            if let Ok(depth) = db::count_pending_failed_events(&self.db, &self.config.network).await
+            {
                 metrics::set_persist_dead_letter_backlog(depth);
             }
 
@@ -1165,7 +1161,10 @@ impl Streamer {
                     ledger_hash = match self.rpc.get_ledger(advance_to).await {
                         Ok(Some(h)) => h,
                         Ok(None) => {
-                            tracing::warn!(seq = advance_to, "getLedgers returned no ledger for sequence");
+                            tracing::warn!(
+                                seq = advance_to,
+                                "getLedgers returned no ledger for sequence"
+                            );
                             String::new()
                         }
                         Err(e) => {
@@ -1214,6 +1213,10 @@ impl Streamer {
 
             // Per-invocation fee + declared-resource metering for tracked
             // contracts (issue #266), fetched with bounded concurrency (issue #724).
+            let mut tx_metrics: HashMap<
+                String,
+                Option<crate::parser::invocation_metrics::InvocationMetrics>,
+            > = HashMap::new();
             let mut invocation_metrics: Vec<db::InvocationMetricRow<'_>> = Vec::new();
             if self.contract_filter.is_some() {
                 let mut unique_hashes: Vec<String> = Vec::new();
@@ -1227,18 +1230,19 @@ impl Streamer {
                 use futures::stream::{self, StreamExt};
                 let concurrency = 16;
                 let streamer = &*self;
-                let fetched_results: Vec<(String, Option<crate::parser::invocation_metrics::InvocationMetrics>)> =
-                    stream::iter(unique_hashes)
-                        .map(|tx_hash| async move {
-                            let decoded = streamer.fetch_invocation_metrics(&tx_hash).await;
-                            (tx_hash, decoded)
-                        })
-                        .buffer_unordered(concurrency)
-                        .collect()
-                        .await;
+                let fetched_results: Vec<(
+                    String,
+                    Option<crate::parser::invocation_metrics::InvocationMetrics>,
+                )> = stream::iter(unique_hashes)
+                    .map(|tx_hash| async move {
+                        let decoded = streamer.fetch_invocation_metrics(&tx_hash).await;
+                        (tx_hash, decoded)
+                    })
+                    .buffer_unordered(concurrency)
+                    .collect()
+                    .await;
 
-                let tx_metrics: HashMap<String, Option<crate::parser::invocation_metrics::InvocationMetrics>> =
-                    fetched_results.into_iter().collect();
+                tx_metrics.extend(fetched_results);
 
                 let mut seen_pairs: HashSet<(&str, &str)> = HashSet::new();
                 for event in &page_events {
@@ -2115,7 +2119,8 @@ mod tests {
         // skipped_from = 0 + 1 = 1, skipped_to = 158.
         // skipped_count = 158.
         let run_handle = tokio::spawn(async move {
-            s.run(shutdown_clone).await
+            s.run(shutdown_clone, crate::liveness::Heartbeat::new())
+                .await
         });
 
         // Poll DB for backfill_jobs row until inserted or timeout.
@@ -2140,8 +2145,14 @@ mod tests {
         shutdown.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(5), run_handle).await;
 
-        assert!(job_found, "expected backfill_jobs row to be inserted by run loop");
-        assert_eq!(row_data.0, 1, "from_ledger should be initial_cursor (0) + 1");
+        assert!(
+            job_found,
+            "expected backfill_jobs row to be inserted by run loop"
+        );
+        assert_eq!(
+            row_data.0, 1,
+            "from_ledger should be initial_cursor (0) + 1"
+        );
         assert_eq!(row_data.1, 158, "to_ledger should be floor - 1 + margin");
         assert_eq!(row_data.2, "pending");
 

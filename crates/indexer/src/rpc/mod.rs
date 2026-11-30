@@ -1202,8 +1202,14 @@ mod tests {
 
     #[test]
     fn parse_ledger_from_cursor_parses_various_formats() {
-        assert_eq!(parse_ledger_from_cursor("0000000000000001000-0000000000"), Some(1000));
-        assert_eq!(parse_ledger_from_cursor("0000000000000000007-0000000001"), Some(7));
+        assert_eq!(
+            parse_ledger_from_cursor("0000000000000001000-0000000000"),
+            Some(1000)
+        );
+        assert_eq!(
+            parse_ledger_from_cursor("0000000000000000007-0000000001"),
+            Some(7)
+        );
         assert_eq!(parse_ledger_from_cursor("12345-0"), Some(12345));
         assert_eq!(parse_ledger_from_cursor("54321"), Some(54321));
         assert_eq!(parse_ledger_from_cursor(""), None);
@@ -1220,13 +1226,17 @@ mod tests {
         });
         let res: GetEventsResult = serde_json::from_value(json).expect("must deserialize");
         assert_eq!(res.latest_ledger, 1000);
-        assert_eq!(res.cursor.as_deref(), Some("0000000000000001000-0000000000"));
+        assert_eq!(
+            res.cursor.as_deref(),
+            Some("0000000000000001000-0000000000")
+        );
 
         let json_no_cursor = serde_json::json!({
             "events": [],
             "latestLedger": 500
         });
-        let res2: GetEventsResult = serde_json::from_value(json_no_cursor).expect("must deserialize");
+        let res2: GetEventsResult =
+            serde_json::from_value(json_no_cursor).expect("must deserialize");
         assert_eq!(res2.latest_ledger, 500);
         assert_eq!(res2.cursor, None);
     }

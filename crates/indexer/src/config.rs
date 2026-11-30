@@ -534,9 +534,7 @@ impl Config {
         // Shared secret for /admin/dead-letter (issue #764). Deliberately not
         // range/shape validated beyond non-empty: it's an opaque bearer
         // token, not a structured value.
-        let admin_token = std::env::var("ADMIN_TOKEN")
-            .ok()
-            .filter(|s| !s.is_empty());
+        let admin_token = std::env::var("ADMIN_TOKEN").ok().filter(|s| !s.is_empty());
 
         // ── Bail if any errors were collected ────────────────────────────────
         if !errors.is_empty() {

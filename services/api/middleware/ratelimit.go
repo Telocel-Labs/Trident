@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -35,15 +36,15 @@ type TierDB interface {
 
 // RateLimitConfig configures TieredRateLimit.
 type RateLimitConfig struct {
-// Quotas maps tier names to their daily/monthly request quotas. When nil,
-// quota enforcement is disabled (issue #758).
-Quotas map[string]QuotaConfig
-// QuotaFn increments a quota counter; defaults to a Redis INCR with expiry.
-// Set in tests.
-QuotaFn QuotaCounterFn
-	Redis *redis.Client
-	DB    TierDB
-	Tiers map[string]TierConfig
+	// Quotas maps tier names to their daily/monthly request quotas. When nil,
+	// quota enforcement is disabled (issue #758).
+	Quotas map[string]QuotaConfig
+	// QuotaFn increments a quota counter; defaults to a Redis INCR with expiry.
+	// Set in tests.
+	QuotaFn QuotaCounterFn
+	Redis   *redis.Client
+	DB      TierDB
+	Tiers   map[string]TierConfig
 	// Cache holds resolved key->tier entries. Share a single instance (see
 	// NewTierCache) with the api-key admin handler so a tier change can evict
 	// the affected entry immediately instead of waiting for the TTL. When nil,
@@ -122,18 +123,30 @@ func (tc *TierCache) resolve(ctx context.Context, apiKey string, db TierDB) stri
 	// has to match what admin's UpdateAPIKey passes to InvalidateTier, which
 	// is the raw key_hash column value (plain SHA-256).
 	hash := sha256KeyHash(apiKey)
-	if t, ok := tc.get(hash); ok {
-		return t
+	known, fresh := tc.get(hash)
+	if fresh {
+		return known
 	}
 	tier := "free"
 	if db != nil {
 		ctx2, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 		defer cancel()
 		var t string
-		if err := db.QueryRow(ctx2,
+		err := db.QueryRow(ctx2,
 			`SELECT rate_limit_tier FROM api_keys WHERE key_hash = $1`, hash,
-		).Scan(&t); err == nil && t != "" {
+		).Scan(&t)
+		switch {
+		case err == nil && t != "":
 			tier = t
+		case err != nil && !errors.Is(err, pgx.ErrNoRows):
+			// A failed lookup says nothing about the key's tier, so it is
+			// not cached: keep the last known tier, or fall back to free for
+			// this request only and retry on the next (issue #754).
+			slog.Warn("rate limit tier lookup failed", "err", err)
+			if known != "" {
+				return known
+			}
+			return tier
 		}
 	}
 	tc.set(hash, tier)
@@ -215,6 +228,10 @@ func TieredRateLimit(cfg RateLimitConfig) func(http.Handler) http.Handler {
 	if tc == nil {
 		tc = NewTierCache()
 	}
+	quotaIncr := cfg.QuotaFn
+	if quotaIncr == nil && cfg.Redis != nil {
+		quotaIncr = redisQuotaCounter(cfg.Redis)
+	}
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -258,6 +275,16 @@ func TieredRateLimit(cfg RateLimitConfig) func(http.Handler) http.Handler {
 				return
 			}
 
+			if cfg.Quotas != nil && quotaIncr != nil {
+				q, ok := cfg.Quotas[tier]
+				if !ok {
+					q = cfg.Quotas["free"]
+				}
+				if !checkQuota(w, r, quotaIncr, q, hashKey(key)) {
+					return
+				}
+			}
+
 			rlAllowed.Add(1)
 			next.ServeHTTP(w, r)
 		})
@@ -298,11 +325,11 @@ func envInt(key string, def int) int {
 // evictExpired removes all expired entries from the cache. Internal helper
 // used by tests.
 func (tc *TierCache) evictExpired(now time.Time) {
-tc.mu.Lock()
-for k, e := range tc.entries {
-if e.exp.Before(now) {
-delete(tc.entries, k)
-}
-}
-tc.mu.Unlock()
+	tc.mu.Lock()
+	for k, e := range tc.entries {
+		if e.exp.Before(now) {
+			delete(tc.entries, k)
+		}
+	}
+	tc.mu.Unlock()
 }

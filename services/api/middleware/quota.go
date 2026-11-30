@@ -24,7 +24,8 @@ type QuotaConfig struct {
 // value. The counter must expire at expireAt (the end of the quota period).
 type QuotaCounterFn func(ctx context.Context, key string, expireAt time.Time) (int64, error)
 
-func defaultQuotas() map[string]QuotaConfig {
+// DefaultQuotas returns the per-tier quotas, read from the QUOTA_* env vars.
+func DefaultQuotas() map[string]QuotaConfig {
 	pro := QuotaConfig{
 		Daily:   int64(envInt("QUOTA_PRO_DAILY", 1_000_000)),
 		Monthly: int64(envInt("QUOTA_PRO_MONTHLY", 20_000_000)),

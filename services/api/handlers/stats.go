@@ -21,6 +21,7 @@ import (
 	"github.com/Depo-dev/trident/services/api/middleware"
 	"github.com/Depo-dev/trident/services/api/validation"
 	"github.com/Depo-dev/trident/services/api/ws"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 )
@@ -306,7 +307,7 @@ func queryIndexerStats(ctx context.Context, db DBPool, network string) (indexerS
 		&row.lastPollAt,
 		&row.lastLedgerTime,
 	)
-	if err != nil {
+	if err != nil && err != pgx.ErrNoRows {
 		return row, err
 	}
 	return row, nil

@@ -1,39 +1,47 @@
-# Migration Recovery Guide: Duplicate Migrations 0033 & 0034
+# Migration recovery: duplicate versions 0033, 0034, 0037 and 0038
 
 ## Background
-Due to concurrent feature branches, database migrations with conflicting versions were merged:
-- `0033_per_network_cursor.sql` collided with `0033_audit_log_failed_auth_details.sql`
-- `0034_webhook_delivery_idempotency_and_retry_state.sql` collided with `0034_partition_default_guard.sql`
 
-These migrations were renumbered to ensure sequential uniqueness:
-- `0033_per_network_cursor.sql` -> `0038_per_network_cursor.sql`
-- `0034_webhook_delivery_idempotency_and_retry_state.sql` -> `0039_webhook_delivery_idempotency_and_retry_state.sql`
+Concurrent branches merged migrations that shared a version number. sqlx keys
+`_sqlx_migrations` by version, so `sqlx migrate run` could not apply both files
+of a pair. The newer file of each pair was renumbered:
 
-## Recovery Steps for Existing Environments
+| Old file | New file |
+|---|---|
+| `0033_per_network_cursor.sql` | `0042_per_network_cursor.sql` |
+| `0034_webhook_delivery_idempotency_and_retry_state.sql` | `0039_webhook_delivery_idempotency_and_retry_state.sql` |
+| `0037_api_keys_expires_at.sql` | `0040_api_keys_expires_at.sql` |
+| `0038_token_events_network_backfill.sql` | `0043_token_events_network_backfill.sql` |
 
-If your deployment environment applied migrations while they had colliding version numbers:
+Every renumbered file is idempotent (`IF NOT EXISTS` guards, or updates that are
+no-ops once applied), so applying it a second time changes nothing.
 
-1. **Check applied migrations:**
+## Recovery for an environment that applied an old number
+
+1. List what the database recorded:
+
    ```sql
-   SELECT version, description, installed_on, success FROM _sqlx_migrations ORDER BY version;
+   SELECT version, description, checksum FROM _sqlx_migrations ORDER BY version;
    ```
 
-2. **If `0033_per_network_cursor` was recorded under version `33`:**
-   Since statement executions in `0038_per_network_cursor.sql` are guarded by `IF NOT EXISTS` / `ON CONFLICT DO NOTHING`, running:
-   ```sql
-   INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
-   VALUES (38, 'per_network_cursor', true, '\x', 0)
-   ON CONFLICT (version) DO NOTHING;
-   ```
-   will mark the renumbered migration as applied without running conflicting statements.
+2. For each of versions 33, 34, 37 and 38, compare the recorded `description`
+   with the file that now owns that version (`audit_log_failed_auth_details`,
+   `partition_default_guard`, `event_outbox_dead_letter`, `dead_letter_network`).
+   If they match, nothing needs doing for that version.
 
-3. **If `0034_webhook_delivery_idempotency_and_retry_state` was recorded under version `34`:**
-   Similarly:
+3. If a version was recorded for the file that has since moved (for example
+   version 33 recorded as `per_network_cursor`), delete that row so sqlx does
+   not report it as modified:
+
    ```sql
-   INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
-   VALUES (39, 'webhook_delivery_idempotency_and_retry_state', true, '\x', 0)
-   ON CONFLICT (version) DO NOTHING;
+   DELETE FROM _sqlx_migrations WHERE version = 33 AND description = 'per network cursor';
    ```
 
-4. **Verify schema state:**
-   Run `sqlx migrate run` to ensure all migrations apply cleanly to completion.
+   Do not insert rows by hand. sqlx checks each recorded checksum against the
+   file, so a made-up checksum fails the next run.
+
+4. Run `sqlx migrate run --source database/migrations`. It applies the file
+   that now owns the freed version and the renumbered file. The renumbered file
+   is a no-op where its changes already exist.
+
+Take a database backup before step 3.
