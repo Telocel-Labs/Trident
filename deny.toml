@@ -118,6 +118,9 @@ ignore = [
     # against a trusted in-cluster peer, not for untrusted client traffic.
     # Triaged 2026-08-30 (#401). Review by 2026-11-30.
     { id = "RUSTSEC-2026-0258", reason = "h2 0.3.27 via tonic 0.11 (no patched 0.3 release); used only for gRPC health checks to a trusted in-cluster peer, not untrusted client traffic. h2 0.4.x upgraded to 0.4.19. Triaged 2026-08-30 (#401). Review by 2026-11-30." },
+
+    { id = "RUSTSEC-2026-0381", reason = "Transitive; webpki-roots 0.25.4 has no 0.25 patch. Triaged 2026-10-21." },
+    { id = "RUSTSEC-2026-0382", reason = "Transitive; rustls-webpki 0.102.8 has no 0.102 patch (0.103 bumped to 0.103.16). Triaged 2026-10-21." },
 ]
 
 [licenses]

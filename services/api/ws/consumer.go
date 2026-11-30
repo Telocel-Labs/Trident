@@ -19,6 +19,33 @@ const StreamKey = "trident:events"
 // internal references don't all need renaming.
 const streamKey = StreamKey
 
+// Redis Stream field names published by the indexer (crates/indexer/src/redis_stream/mod.rs).
+// Defined here and checked by contract tests against Rust constants to prevent schema drift.
+const (
+	StreamFieldContractID      = "contract_id"
+	StreamFieldLedgerSequence  = "ledger_sequence"
+	StreamFieldLedgerTimestamp = "ledger_timestamp"
+	StreamFieldTransactionHash = "transaction_hash"
+	StreamFieldEventIndex      = "event_index"
+	StreamFieldEventType       = "event_type"
+	StreamFieldTopics          = "topics"
+	StreamFieldData            = "data"
+	StreamFieldEventID         = "event_id"
+)
+
+// StreamAllFields contains all known fields that may appear on the event stream.
+var StreamAllFields = []string{
+	StreamFieldContractID,
+	StreamFieldLedgerSequence,
+	StreamFieldLedgerTimestamp,
+	StreamFieldTransactionHash,
+	StreamFieldEventIndex,
+	StreamFieldEventType,
+	StreamFieldTopics,
+	StreamFieldData,
+	StreamFieldEventID,
+}
+
 // streamEntry is the JSON structure expected in each Redis Stream message value.
 type streamEntry struct {
 	ContractID string          `json:"contract_id"`
@@ -41,7 +68,7 @@ func redisValString(val any) string {
 // It supports both the flat fields published by crates/indexer/src/redis_stream/mod.rs
 // (contract_id, ledger_sequence, topics, data, etc.) and legacy JSON envelopes in "data".
 func parseStreamMessage(values map[string]any) (contractID string, payload []byte, ok bool) {
-	cid := redisValString(values["contract_id"])
+	cid := redisValString(values[StreamFieldContractID])
 	if cid != "" {
 		eventMap := make(map[string]any, len(values))
 		for k, v := range values {
@@ -54,7 +81,7 @@ func parseStreamMessage(values map[string]any) (contractID string, payload []byt
 		return cid, b, true
 	}
 
-	if raw, exists := values["data"]; exists {
+	if raw, exists := values[StreamFieldData]; exists {
 		rawStr := redisValString(raw)
 		if rawStr != "" {
 			var entry streamEntry
