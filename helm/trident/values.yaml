@@ -266,6 +266,7 @@ goApi:
     # CNI/cloud (issue #779). Override trustedProxyCIDRs below if a cluster
     # uses a non-RFC1918 pod network.
     TRUSTED_PROXY_ENABLED: "true"
+    EVENT_RETENTION_DAYS: "0"
   # Internal Prometheus metrics server (METRICS_PORT, issue #58), separate
   # from the public API port and from the legacy /metrics route mounted on
   # it. Exposed as its own container/Service port so a ServiceMonitor can
