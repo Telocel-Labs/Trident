@@ -67,7 +67,6 @@
 //!
 //! See `docs/runbooks/indexer-stalled.md` for the triage procedure that
 //! distinguishes these three cases.
-=======
 
 #![allow(dead_code)] // Slack/PagerDuty sinks and Severity::Info are configured but not yet wired into the Alerter constructor.
 use chrono::Utc;
