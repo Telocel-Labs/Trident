@@ -290,6 +290,21 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
     next_attempt_at TIMESTAMPTZ
 );
 
+-- Durable per-subscription webhook delivery queue (migration 0041).
+CREATE TABLE IF NOT EXISTS webhook_outbox (
+    id              BIGSERIAL   PRIMARY KEY,
+    subscription_id UUID        NOT NULL REFERENCES webhook_subscriptions(id) ON DELETE CASCADE,
+    event_id        TEXT        NOT NULL,
+    event           JSONB       NOT NULL,
+    attempt         INT         NOT NULL DEFAULT 0,
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    locked_until    TIMESTAMPTZ,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT uq_webhook_outbox_subscription_event UNIQUE (subscription_id, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_outbox_due ON webhook_outbox (next_attempt_at);
+
 -- Defined here rather than beside the other updated_at triggers above: a
 -- trigger cannot be created before its table, and schema.sql must apply
 -- cleanly to an empty database (checked by scripts/check-schema-drift.sh).

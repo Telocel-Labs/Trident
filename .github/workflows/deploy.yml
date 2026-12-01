@@ -399,7 +399,7 @@ jobs:
 
       - name: Smoke test summary
         if: success()
-        run: |
+        run: echo "All smoke tests passed against ${{ needs.plan.outputs.url }}"
 
   # ---------------------------------------------------------------------------
   # Automatic rollback on a failed deploy or smoke test (issue #621).

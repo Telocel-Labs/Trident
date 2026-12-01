@@ -350,20 +350,33 @@ func main() {
 	// OpenAPI inventory contract test (issue #513): every route is either
 	// documented in api/openapi.yaml or carries an explicit exemption, and the
 	// test fails on any drift in either direction.
-	// nil (untyped) when STELLAR_RPC_URL is unset, so CallContract's `rpc ==
-	// nil` check reports 503 rather than a typed-nil interface slipping
-	// through and panicking on first use.
-	var sorobanCaller handlers.SorobanRPCCaller
-	if rpcURL := os.Getenv("STELLAR_RPC_URL"); rpcURL != "" {
-		rpcClient, err := sorobanrpc.NewClient(rpcURL)
-		if err != nil {
-			// A malformed STELLAR_RPC_HEADERS must not silently start an
-			// unauthenticated client that 401s every contract call.
-			slog.Error("invalid Stellar RPC configuration", "err", err)
-			os.Exit(1)
-		}
-		sorobanCaller = rpcClient
+	// A malformed STELLAR_RPC_HEADERS must not silently start an
+	// unauthenticated client that 401s every contract call.
+	rpcHeaders, err := sorobanrpc.HeadersFromEnv()
+	if err != nil {
+		slog.Error("invalid Stellar RPC configuration", "err", err)
+		os.Exit(1)
 	}
+	callCfg := handlers.ContractCallConfig{
+		Callers:  sorobanCallersFromEnv(rpcHeaders),
+		CacheTTL: time.Duration(envInt("CONTRACT_CALL_CACHE_TTL_SECONDS", 5)) * time.Second,
+	}
+	if redisClient != nil {
+		callCfg.SimulationAllowed = middleware.NewSimulationBudget(redisClient, int64(envInt("CONTRACT_CALL_SIMS_PER_MINUTE", 30)))
+	}
+	var streamStore middleware.StreamStore = middleware.NewMemoryStreamStore()
+	if redisClient != nil {
+		streamStore = middleware.NewRedisStreamStore(redisClient)
+	}
+	var streamDB middleware.TierDB
+	if pool != nil {
+		streamDB = pool
+	}
+	streamLimiter := middleware.NewStreamLimiter(middleware.StreamLimitConfig{Store: streamStore, Cache: tierCache, DB: streamDB})
+	sseLimiter := middleware.NewStreamLimiter(middleware.StreamLimitConfig{
+		Store: streamStore, Cache: tierCache, DB: streamDB,
+		MaxPerProcess: envInt("MAX_SSE_CONNECTIONS", 1000),
+	})
 	var rlDB middleware.TierDB
 	if pool != nil {
 		rlDB = pool
@@ -389,7 +402,9 @@ func main() {
 		adminCfg:         adminCfg,
 		contractCfg:      handlers.ContractConfig{AdminKey: os.Getenv("ADMIN_API_KEY"), DB: pool},
 		apiKeyCfg:        apiKeyCfg,
-		sorobanCaller:    sorobanCaller,
+		callCfg:          callCfg,
+		streamLimiter:    streamLimiter,
+		sseLimiter:       sseLimiter,
 		webhookDB:        webhookDB,
 		hub:              hub,
 	})
@@ -703,13 +718,10 @@ func startRetentionJob(ctx context.Context, pool *pgxpool.Pool) {
 		// Delay first run to avoid re-running on restart/crash-loop
 		time.Sleep(60 * time.Second)
 
-		run := func() {
-			// Leader election using advisory lock (issue #731)
-			var locked bool
-			if err := pool.QueryRow(ctx, "SELECT pg_try_advisory_lock(123456789, 100)").Scan(&locked); err != nil || !locked {
-				return
-			}
-			defer pool.Exec(context.Background(), "SELECT pg_advisory_unlock(123456789, 100)")
+		// Leader election using advisory lock (issue #731).
+		var runLocked func()
+		run := func() { handlers.WithAdvisoryLock(ctx, pool, 123456789, 100, runLocked) }
+		runLocked = func() {
 			cleanupCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 			defer cancel()
 
@@ -839,14 +851,13 @@ func runUsageRollupCleanup(ctx context.Context, pool *pgxpool.Pool) {
 	ticker := time.NewTicker(usageRollupCleanupInterval)
 	defer ticker.Stop()
 
+	var cleanupLocked func(context.Context)
 	cleanup := func() {
 		cleanupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		var locked bool
-		if err := pool.QueryRow(cleanupCtx, "SELECT pg_try_advisory_lock(123456789, 103)").Scan(&locked); err != nil || !locked {
-			return
-		}
-		defer pool.Exec(context.Background(), "SELECT pg_advisory_unlock(123456789, 103)")
+		handlers.WithAdvisoryLock(cleanupCtx, pool, 123456789, 103, func() { cleanupLocked(cleanupCtx) })
+	}
+	cleanupLocked = func(cleanupCtx context.Context) {
 		if _, err := pool.Exec(cleanupCtx,
 			`DELETE FROM usage_rollup WHERE period_start < NOW() - $1::interval`,
 			fmt.Sprintf("%d seconds", int64(usageRollupRetention.Seconds())),

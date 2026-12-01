@@ -22,7 +22,7 @@ inputs:
     description: Try to reuse the integration.yml artifact first ("true"/"false"). Scheduled and manual runs have no integration run to reuse.
     default: "true"
   token:
-    description: Token with `actions: read`.
+    description: "Token with `actions: read`."
     required: true
 
 runs:

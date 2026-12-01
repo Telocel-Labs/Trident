@@ -34,13 +34,14 @@ func readWSTextFrame(t *testing.T, r *bufio.Reader) []byte {
 		isMasked := (header[1] & 0x80) != 0
 		payloadLen := int(header[1] & 0x7F)
 
-		if payloadLen == 126 {
+		switch payloadLen {
+		case 126:
 			b := make([]byte, 2)
 			if _, err := io.ReadFull(r, b); err != nil {
 				t.Fatalf("read extended length: %v", err)
 			}
 			payloadLen = int(binary.BigEndian.Uint16(b))
-		} else if payloadLen == 127 {
+		case 127:
 			b := make([]byte, 8)
 			if _, err := io.ReadFull(r, b); err != nil {
 				t.Fatalf("read 64-bit length: %v", err)
@@ -82,7 +83,7 @@ func TestIntegration_MultiReplicaWebSocketFanout(t *testing.T) {
 
 	s := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: s.Addr()})
-	defer rdb.Close()
+	defer func() { _ = rdb.Close() }()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -108,7 +109,7 @@ func TestIntegration_MultiReplicaWebSocketFanout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial server A: %v", err)
 	}
-	defer connA.Close()
+	defer func() { _ = connA.Close() }()
 
 	reqA := fmt.Sprintf("GET /ws?contractId=%s HTTP/1.1\r\n"+
 		"Host: %s\r\n"+
@@ -134,7 +135,7 @@ func TestIntegration_MultiReplicaWebSocketFanout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial server B: %v", err)
 	}
-	defer connB.Close()
+	defer func() { _ = connB.Close() }()
 
 	reqB := fmt.Sprintf("GET /ws?contractId=%s HTTP/1.1\r\n"+
 		"Host: %s\r\n"+
@@ -260,7 +261,7 @@ func TestIntegration_IndexerPublishedEventDeliveredToWebSocketClient(t *testing.
 
 	s := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: s.Addr()})
-	defer rdb.Close()
+	defer func() { _ = rdb.Close() }()
 
 	hub := ws.NewHub()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -283,7 +284,7 @@ func TestIntegration_IndexerPublishedEventDeliveredToWebSocketClient(t *testing.
 	if err != nil {
 		t.Fatalf("dial server: %v", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	// Perform WebSocket handshake
 	req := fmt.Sprintf("GET /ws?contractId=%s HTTP/1.1\r\n"+

@@ -1415,3 +1415,68 @@ lower urgency.
 3. Check available storage capacity in the backup bucket/volume.
 
 **Escalation:** `severity: critical` — page on-call to investigate immediately.
+
+## TridentIndexerReorgDetected
+
+**Means:** `increase(trident_indexer_reorgs_total[15m]) > 0`. The indexer found that the RPC's history no longer matched what it had stored, deleted the affected rows and rewound its cursor (issue #196).
+
+**Why this threshold:** any reorg is worth knowing about. The data heals itself, but webhook and stream consumers may already have received events that were then reverted.
+
+**First steps:**
+1. Check indexer logs around the alert for the reorg's ledger range.
+2. Confirm the cursor moved forward again after the rewind (`trident_indexer_last_ledger`).
+3. If reorgs repeat, check whether the RPC endpoint is serving inconsistent history, and fail over to another endpoint.
+
+**Escalation:** `severity: warning`.
+
+## TridentIndexerRPCBreakerOpen
+
+**Means:** `trident_indexer_rpc_breaker_state == 1` for 5 minutes. The RPC circuit breaker tripped on repeated failures, and every poll is skipped until a probe call succeeds. Ingestion is paused.
+
+**Why this threshold:** 5 minutes rules out a brief blip. Past that, lag grows by about one ledger every 5 seconds.
+
+**First steps:**
+1. Check `trident_indexer_rpc_consecutive_failures` and the indexer logs for the RPC error.
+2. Check the RPC provider's status, credentials (`STELLAR_RPC_HEADERS`) and rate limits.
+3. If one endpoint is down, make sure `STELLAR_RPC_URLS` lists a healthy fallback.
+
+**Escalation:** `severity: critical`. Page on-call; this escalates into `TridentIndexerLagWarning`/`Critical`.
+
+## TridentIndexerLedgerGapsPresent
+
+**Means:** `trident_indexer_ledger_gaps_total > 0` for 15 minutes. The gap scan found missing `ledger_metadata` sequences that have not been backfilled (issue #216), so `soroban_events` is incomplete for those ledgers.
+
+**Why this threshold:** the backfill queue normally closes a gap within minutes. A gap still open after 15 minutes means the backfill is stuck or failing.
+
+**First steps:**
+1. Check the backfill job's logs and the `backfill_jobs` table for failed or stalled jobs.
+2. Check whether the missing ledgers are still inside the RPC's retention window. If not, they need an archive source.
+3. Re-queue the range once the cause is fixed.
+
+**Escalation:** `severity: warning`.
+
+## TridentIndexerPartitionMaintenanceFailing
+
+**Means:** `ensure_future_event_partitions` failed on its daily run (issue #431).
+
+**Why this threshold:** one failure is not urgent, but repeated failures use up the partition lookahead and lead to `TridentPartitionExhaustionWarning`/`Exhausted`.
+
+**First steps:**
+1. Search indexer logs for `failed to run ensure_future_event_partitions`.
+2. Check the database role's permission to create partitions, and look for lock contention.
+3. Run the function by hand once fixed, and confirm `trident_indexer_partition_lookahead_ledgers` goes up.
+
+**Escalation:** `severity: warning`.
+
+## TridentRetentionJobFailing
+
+**Means:** `prune_soroban_events` failed on its daily run (issue #482). `soroban_events` keeps growing past its retention window until a run succeeds.
+
+**Why this threshold:** one missed run costs a day of growth. Repeated misses bring the disk-capacity alerts forward.
+
+**First steps:**
+1. Search indexer logs for the retention job error.
+2. Check for lock contention with partition maintenance or long-running queries.
+3. Run the prune by hand once fixed, and check table size.
+
+**Escalation:** `severity: warning`.

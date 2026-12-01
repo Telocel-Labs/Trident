@@ -23,7 +23,7 @@ func splitURLs(raw string) []string {
 // NETWORK (default testnet); STELLAR_RPC_URLS_TESTNET / _MAINNET (or the
 // singular _URL_ forms) add or override a specific network. A key whose
 // network has no caller is rejected by the contract-call handler.
-func sorobanCallersFrom(getenv func(string) string) map[string]handlers.SorobanRPCCaller {
+func sorobanCallersFrom(getenv func(string) string, headers map[string]string) map[string]handlers.SorobanRPCCaller {
 	callers := map[string]handlers.SorobanRPCCaller{}
 
 	network := strings.ToLower(strings.TrimSpace(getenv("NETWORK")))
@@ -31,9 +31,9 @@ func sorobanCallersFrom(getenv func(string) string) map[string]handlers.SorobanR
 		network = "testnet"
 	}
 	if urls := splitURLs(getenv("STELLAR_RPC_URLS")); len(urls) > 0 {
-		callers[network] = sorobanrpc.NewFailoverClient(urls)
+		callers[network] = sorobanrpc.NewFailoverClient(urls, headers)
 	} else if urls := splitURLs(getenv("STELLAR_RPC_URL")); len(urls) > 0 {
-		callers[network] = sorobanrpc.NewFailoverClient(urls)
+		callers[network] = sorobanrpc.NewFailoverClient(urls, headers)
 	}
 
 	for _, n := range []string{"testnet", "mainnet"} {
@@ -43,12 +43,12 @@ func sorobanCallersFrom(getenv func(string) string) map[string]handlers.SorobanR
 			urls = splitURLs(getenv("STELLAR_RPC_URL_" + suffix))
 		}
 		if len(urls) > 0 {
-			callers[n] = sorobanrpc.NewFailoverClient(urls)
+			callers[n] = sorobanrpc.NewFailoverClient(urls, headers)
 		}
 	}
 	return callers
 }
 
-func sorobanCallersFromEnv() map[string]handlers.SorobanRPCCaller {
-	return sorobanCallersFrom(os.Getenv)
+func sorobanCallersFromEnv(headers map[string]string) map[string]handlers.SorobanRPCCaller {
+	return sorobanCallersFrom(os.Getenv, headers)
 }

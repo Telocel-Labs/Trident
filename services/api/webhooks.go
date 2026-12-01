@@ -257,10 +257,22 @@ func startWebhookWorker(ctx context.Context, db *sql.DB, redisClient *redis.Clie
 		consumerName = "webhook-worker"
 	}
 
-	// A routine restart mid-backoff must not silently drop a pending retry
-	// (issue #651) — resume anything left mid-backoff before picking up new
-	// stream entries.
+	// Drain retries left mid-backoff by the pre-outbox delivery path
+	// (issue #651); new deliveries all go through webhook_outbox.
 	resumePendingWebhookRetries(ctx, db)
+
+	cfg := loadWebhookRetryConfig()
+	wake := make(chan struct{}, cfg.Workers)
+	store := sqlWebhookOutbox{db: db}
+	for i := 0; i < cfg.Workers; i++ {
+		go runWebhookDeliveryWorker(ctx, store, cfg, wake)
+	}
+
+	ack := func(id string) {
+		if _, err := redisClient.XAck(ctx, streamKey, groupName, id).Result(); err != nil {
+			slog.Warn("failed to ack message", "err", err)
+		}
+	}
 
 	go func() {
 		for {
@@ -273,7 +285,10 @@ func startWebhookWorker(ctx context.Context, db *sql.DB, redisClient *redis.Clie
 				NoAck:    false,
 			}).Result()
 			if err != nil {
-				if errors.Is(err, context.Canceled) || errors.Is(err, redis.Nil) {
+				if errors.Is(err, redis.Nil) {
+					continue
+				}
+				if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 					return
 				}
 				slog.Error("webhook worker read failed", "err", err)
@@ -282,44 +297,54 @@ func startWebhookWorker(ctx context.Context, db *sql.DB, redisClient *redis.Clie
 			}
 			for _, stream := range entries {
 				for _, message := range stream.Messages {
-					var event webhookEvent
-					if raw, ok := message.Values["event"]; ok {
-						if parsed, err := parseWebhookEvent(raw); err == nil {
-							event = parsed
-						} else {
-							slog.Error("failed to parse webhook event", "err", err)
-							if _, ackErr := redisClient.XAck(ctx, streamKey, groupName, message.ID).Result(); ackErr != nil {
-								slog.Warn("failed to ack message", "err", ackErr)
-							}
-							continue
-						}
-					} else if raw, ok := message.Values["payload"]; ok {
-						if parsed, err := parseWebhookEvent(raw); err == nil {
-							event = parsed
-						} else {
-							slog.Error("failed to parse webhook payload", "err", err)
-							if _, ackErr := redisClient.XAck(ctx, streamKey, groupName, message.ID).Result(); ackErr != nil {
-								slog.Warn("failed to ack message", "err", ackErr)
-							}
-							continue
-						}
-					} else {
+					raw, ok := message.Values["event"]
+					if !ok {
+						raw, ok = message.Values["payload"]
+					}
+					if !ok {
 						slog.Warn("webhook worker received empty payload", "id", message.ID)
-						if _, ackErr := redisClient.XAck(ctx, streamKey, groupName, message.ID).Result(); ackErr != nil {
-							slog.Warn("failed to ack message", "err", ackErr)
-						}
+						ack(message.ID)
 						continue
 					}
-					if err := processWebhookEvent(ctx, db, redisClient, event); err != nil {
-						slog.Error("webhook delivery failed", "err", err)
+					event, err := parseWebhookEvent(raw)
+					if err != nil {
+						slog.Error("failed to parse webhook event", "err", err)
+						ack(message.ID)
+						continue
 					}
-					if _, err := redisClient.XAck(ctx, streamKey, groupName, message.ID).Result(); err != nil {
-						slog.Warn("failed to ack message", "err", err)
+					queued, err := enqueueWithRetry(ctx, db, event)
+					if err != nil {
+						return
+					}
+					ack(message.ID)
+					for i := int64(0); i < queued; i++ {
+						select {
+						case wake <- struct{}{}:
+						default:
+						}
 					}
 				}
 			}
 		}
 	}()
+}
+
+// enqueueWithRetry persists the delivery intents for an event, retrying until
+// it succeeds so the stream entry is never acked before it is durable. It
+// only returns an error when ctx is done.
+func enqueueWithRetry(ctx context.Context, db *sql.DB, event webhookEvent) (int64, error) {
+	for {
+		queued, err := enqueueWebhookEvent(ctx, db, event)
+		if err == nil {
+			return queued, nil
+		}
+		slog.Error("failed to enqueue webhook deliveries", "event_id", event.ID, "err", err)
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(webhookEnqueueRetryDelay):
+		}
+	}
 }
 
 // webhookSecretOverlapHours returns how long a rotated (secondary) webhook
@@ -407,51 +432,6 @@ func parseWebhookEvent(raw any) (webhookEvent, error) {
 	default:
 		return webhookEvent{}, fmt.Errorf("unsupported event payload type %T", raw)
 	}
-}
-
-func processWebhookEvent(ctx context.Context, db *sql.DB, redisClient *redis.Client, event webhookEvent) error {
-	if db == nil {
-		return nil
-	}
-	rows, err := db.QueryContext(ctx, `
-		SELECT id, api_key_id, contract_id, topic0, target_url, secret, secondary_secret, created_at, paused_at, network
-		FROM webhook_subscriptions
-		WHERE contract_id = $1
-		  AND paused_at IS NULL
-		  AND (topic0 IS NULL OR topic0 = $2)
-		  AND network = $3
-	`, event.ContractID, event.Topic0, event.Network)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = rows.Close() }()
-
-	var subs []webhookSubscription
-	for rows.Next() {
-		var sub webhookSubscription
-		var topic0 sql.NullString
-		var pausedAt sql.NullTime
-		var secondarySecret sql.NullString
-		if err := rows.Scan(&sub.ID, &sub.APIKeyID, &sub.ContractID, &topic0, &sub.TargetURL, &sub.Secret, &secondarySecret, &sub.CreatedAt, &pausedAt, &sub.Network); err != nil {
-			return err
-		}
-		if topic0.Valid {
-			sub.Topic0 = &topic0.String
-		}
-		if pausedAt.Valid {
-			sub.PausedAt = &pausedAt.Time
-		}
-		if secondarySecret.Valid {
-			sub.SecondarySecret = &secondarySecret.String
-		}
-		subs = append(subs, sub)
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-
-	deliverToSubscriptions(ctx, db, redisClient, subs, event)
-	return nil
 }
 
 // deliverToSubscriptions fans out deliveries for one event concurrently

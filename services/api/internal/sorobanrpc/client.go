@@ -190,10 +190,10 @@ type FailoverClient struct {
 
 // NewFailoverClient builds a FailoverClient from a list of URLs. It tries each
 // URL in sequence until one succeeds or all fail.
-func NewFailoverClient(urls []string) *FailoverClient {
+func NewFailoverClient(urls []string, headers map[string]string) *FailoverClient {
 	clients := make([]*Client, 0, len(urls))
 	for _, url := range urls {
-		clients = append(clients, NewClientWithHeaders(url, nil))
+		clients = append(clients, NewClientWithHeaders(url, headers))
 	}
 	return &FailoverClient{clients: clients}
 }

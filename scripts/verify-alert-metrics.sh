@@ -142,7 +142,11 @@ FUNCS = {
 # than on any process — TridentPodOOMKilled reads
 # kube_pod_container_status_terminated_reason, which no application /metrics
 # endpoint can ever serve, so checking for it here would always fail.
-EXTERNAL_EXPORTER_PREFIXES = ("node_", "pg_", "redis_", "container_", "kube_")
+#
+# trident_database_backup_* is written by scripts/backup.sh to the node
+# exporter's textfile collector when a backup finishes, not served by the API
+# or indexer.
+EXTERNAL_EXPORTER_PREFIXES = ("node_", "pg_", "redis_", "container_", "kube_", "trident_database_backup_")
 
 doc = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
 found = set()
@@ -154,6 +158,8 @@ for group in doc.get("groups") or []:
         expr = str(expr)
         # Drop label selectors — their keys and values are not metric names.
         expr = re.sub(r"\{[^}]*\}", " ", expr)
+        # Drop grouping label lists: `by (failure_class)` names a label.
+        expr = re.sub(r"\b(by|without|on|ignoring|group_left|group_right)\s*\([^)]*\)", " ", expr)
         # Drop range/offset windows, so `[5m:1m]` cannot yield a bare `m:1m`.
         expr = re.sub(r"\[[^\]]*\]", " ", expr)
         for tok in re.findall(r"[a-zA-Z_:][a-zA-Z0-9_:]*", expr):

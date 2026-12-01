@@ -26,7 +26,9 @@ type routeDeps struct {
 	adminCfg         handlers.AdminConfig
 	contractCfg      handlers.ContractConfig
 	apiKeyCfg        handlers.APIKeyConfig
-	sorobanCaller    handlers.SorobanRPCCaller
+	callCfg          handlers.ContractCallConfig
+	streamLimiter    func(http.Handler) http.Handler
+	sseLimiter       func(http.Handler) http.Handler
 	webhookDB        *sql.DB
 	hub              *ws.Hub
 	rlCfg            middleware.RateLimitConfig
@@ -111,7 +113,7 @@ func routeBindings() []routeBinding {
 			return http.HandlerFunc(handlers.GetEvent)
 		}),
 		documented("GET", "/v1/events/stream", func(d routeDeps) http.Handler {
-			return handlers.Stream(d.redisClient)
+			return withLimiter(d.sseLimiter, handlers.Stream(d.redisClient))
 		}),
 		documented("GET", "/v1/admin/db", func(d routeDeps) http.Handler {
 			return handlers.AdminDB(d.adminCfg)
@@ -198,7 +200,7 @@ func routeBindings() []routeBinding {
 			return handlers.ContractsStats(d.pool, d.redisClient)
 		}),
 		documented("POST", "/v1/contracts/{id}/call", func(d routeDeps) http.Handler {
-			return handlers.CallContract(d.sorobanCaller)
+			return handlers.CallContractWith(d.callCfg)
 		}),
 		documented("GET", "/v1/webhooks", func(d routeDeps) http.Handler {
 			return listWebhooksHandler(d.webhookDB)
@@ -237,7 +239,9 @@ func routeBindings() []routeBinding {
 		internalOnly("GET", "/internal/status", "operator-facing internals, not part of the public v1 surface",
 			func(d routeDeps) http.Handler { return handlers.InternalStatus() }),
 		internalOnly("", "/ws", "WebSocket upgrade endpoint; documented in the WebSocket guide, not representable as an OpenAPI operation",
-			func(d routeDeps) http.Handler { return middleware.WSConnectionLimit(ws.Handler(d.hub)) }),
+			func(d routeDeps) http.Handler {
+				return middleware.WSConnectionLimit(withLimiter(d.streamLimiter, ws.Handler(d.hub)))
+			}),
 		internalOnly("", "/graphql", "GraphQL-over-WebSocket endpoint; carries its own schema, documented in the GraphQL guide",
 			func(d routeDeps) http.Handler {
 				// GraphQL reuses the REST surface's auth and rate-limit
@@ -246,11 +250,11 @@ func routeBindings() []routeBinding {
 				// that is neither /v1/* nor /ws, and TieredRateLimit keys
 				// off the X-API-Key header, which a WebSocket client never
 				// sends (it authenticates in the connection_init payload).
-				return middleware.WSConnectionLimit(ws.GraphQLHandler(d.hub, ws.GraphQLDeps{
+				return middleware.WSConnectionLimit(withLimiter(d.streamLimiter, ws.GraphQLHandler(d.hub, ws.GraphQLDeps{
 					Auth:        middleware.GraphQLDBAuth(d.authDB),
 					RateLimiter: middleware.GraphQLRateLimiter(d.rlCfg),
 					Backend:     handlers.NewGraphQLBackend(d.pool),
-				}))
+				})))
 			}),
 	}
 }
@@ -275,4 +279,11 @@ func routeInventory() []RegisteredRoute {
 		out = append(out, b.route)
 	}
 	return out
+}
+
+func withLimiter(limit func(http.Handler) http.Handler, h http.Handler) http.Handler {
+	if limit == nil {
+		return h
+	}
+	return limit(h)
 }

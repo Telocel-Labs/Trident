@@ -501,6 +501,11 @@ pub fn install(port: u16) -> Result<(), TridentError> {
     for failure_class in POLL_FAILURE_CLASSES {
         counter!(POLL_FAILURES_TOTAL, "failure_class" => failure_class).increment(0);
     }
+    // Alerted-on series that otherwise appear only after their first event,
+    // so the alert rules have a series to evaluate from the first scrape.
+    gauge!(LEDGER_GAPS_TOTAL).set(0.0);
+    counter!(RETENTION_JOB_FAILURE_TOTAL).increment(0);
+    counter!(RETAINED_FLOOR_LEDGERS_SKIPPED_TOTAL).increment(0);
 
     tracing::info!(port, "Metrics endpoint listening");
     Ok(())
