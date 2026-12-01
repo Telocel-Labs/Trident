@@ -49,6 +49,7 @@ const (
 	usageRollupLookback        = 48 * time.Hour
 	usageRollupRetention       = 400 * 24 * time.Hour
 	usageRollupCleanupInterval = 24 * time.Hour
+	eventRetentionInterval     = 6 * time.Hour
 )
 
 const defaultDBPoolSize = 5
@@ -349,25 +350,38 @@ func main() {
 	// OpenAPI inventory contract test (issue #513): every route is either
 	// documented in api/openapi.yaml or carries an explicit exemption, and the
 	// test fails on any drift in either direction.
-	// nil (untyped) when STELLAR_RPC_URL is unset, so CallContract's `rpc ==
-	// nil` check reports 503 rather than a typed-nil interface slipping
-	// through and panicking on first use.
-	var sorobanCaller handlers.SorobanRPCCaller
-	if rpcURL := os.Getenv("STELLAR_RPC_URL"); rpcURL != "" {
-		rpcClient, err := sorobanrpc.NewClient(rpcURL)
-		if err != nil {
-			// A malformed STELLAR_RPC_HEADERS must not silently start an
-			// unauthenticated client that 401s every contract call.
-			slog.Error("invalid Stellar RPC configuration", "err", err)
-			os.Exit(1)
-		}
-		sorobanCaller = rpcClient
+	// A malformed STELLAR_RPC_HEADERS must not silently start an
+	// unauthenticated client that 401s every contract call.
+	rpcHeaders, err := sorobanrpc.HeadersFromEnv()
+	if err != nil {
+		slog.Error("invalid Stellar RPC configuration", "err", err)
+		os.Exit(1)
 	}
+	callCfg := handlers.ContractCallConfig{
+		Callers:  sorobanCallersFromEnv(rpcHeaders),
+		CacheTTL: time.Duration(envInt("CONTRACT_CALL_CACHE_TTL_SECONDS", 5)) * time.Second,
+	}
+	if redisClient != nil {
+		callCfg.SimulationAllowed = middleware.NewSimulationBudget(redisClient, int64(envInt("CONTRACT_CALL_SIMS_PER_MINUTE", 30)))
+	}
+	var streamStore middleware.StreamStore = middleware.NewMemoryStreamStore()
+	if redisClient != nil {
+		streamStore = middleware.NewRedisStreamStore(redisClient)
+	}
+	var streamDB middleware.TierDB
+	if pool != nil {
+		streamDB = pool
+	}
+	streamLimiter := middleware.NewStreamLimiter(middleware.StreamLimitConfig{Store: streamStore, Cache: tierCache, DB: streamDB})
+	sseLimiter := middleware.NewStreamLimiter(middleware.StreamLimitConfig{
+		Store: streamStore, Cache: tierCache, DB: streamDB,
+		MaxPerProcess: envInt("MAX_SSE_CONNECTIONS", 1000),
+	})
 	var rlDB middleware.TierDB
 	if pool != nil {
 		rlDB = pool
 	}
-	rlCfg := middleware.RateLimitConfig{Redis: redisClient, DB: rlDB, Cache: tierCache}
+	rlCfg := middleware.RateLimitConfig{Redis: redisClient, DB: rlDB, Cache: tierCache, Quotas: middleware.DefaultQuotas()}
 
 	// DB-backed auth middleware with Redis caching and env-var fallback.
 	var authDB middleware.DBAuthConfig
@@ -388,7 +402,9 @@ func main() {
 		adminCfg:         adminCfg,
 		contractCfg:      handlers.ContractConfig{AdminKey: os.Getenv("ADMIN_API_KEY"), DB: pool},
 		apiKeyCfg:        apiKeyCfg,
-		sorobanCaller:    sorobanCaller,
+		callCfg:          callCfg,
+		streamLimiter:    streamLimiter,
+		sseLimiter:       sseLimiter,
 		webhookDB:        webhookDB,
 		hub:              hub,
 	})
@@ -659,7 +675,7 @@ type retentionConfig struct {
 	AuditLogDays          int
 	ParseErrorsDays       int
 	WebhookDeliveriesDays int
-	SorobanEventsDays     int
+	EventRetentionDays    int
 	EventOutboxDays       int
 }
 
@@ -668,11 +684,7 @@ func loadRetentionConfig() retentionConfig {
 		AuditLogDays:          envInt("RETENTION_AUDIT_LOG_DAYS", 90),
 		ParseErrorsDays:       envInt("RETENTION_PARSE_ERRORS_DAYS", 30),
 		WebhookDeliveriesDays: envInt("RETENTION_WEBHOOK_DELIVERIES_DAYS", 30),
-		// Highest-volume table; unlike audit_log/parse_errors/webhook_deliveries
-		// it previously defaulted to 0 (disabled), letting it grow unbounded
-		// with growing indexes/WAL/vacuum pressure unless an operator opted in
-		// explicitly (#645). 90 days matches the audit log's window.
-		SorobanEventsDays: envInt("RETENTION_SOROBAN_EVENTS_DAYS", 90),
+		EventRetentionDays:    envInt("EVENT_RETENTION_DAYS", 0),
 		// event_outbox is the fastest-growing unbounded table (issue #604):
 		// rows are only ever flipped published = TRUE, never deleted, and
 		// each carries a full JSONB copy of the event. 7 days is generous
@@ -697,6 +709,7 @@ func envInt(key string, defaultVal int) int {
 func startRetentionJob(ctx context.Context, pool *pgxpool.Pool) {
 	cfg := loadRetentionConfig()
 	interval := 6 * time.Hour
+	startSorobanEventRetentionJob(ctx, pool, cfg.EventRetentionDays)
 
 	go func() {
 		ticker := time.NewTicker(interval)
@@ -705,13 +718,10 @@ func startRetentionJob(ctx context.Context, pool *pgxpool.Pool) {
 		// Delay first run to avoid re-running on restart/crash-loop
 		time.Sleep(60 * time.Second)
 
-		run := func() {
-			// Leader election using advisory lock (issue #731)
-			var locked bool
-			if err := pool.QueryRow(ctx, "SELECT pg_try_advisory_lock(123456789, 100)").Scan(&locked); err != nil || !locked {
-				return
-			}
-			defer pool.Exec(context.Background(), "SELECT pg_advisory_unlock(123456789, 100)")
+		// Leader election using advisory lock (issue #731).
+		var runLocked func()
+		run := func() { handlers.WithAdvisoryLock(ctx, pool, 123456789, 100, runLocked) }
+		runLocked = func() {
 			cleanupCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 			defer cancel()
 
@@ -731,10 +741,6 @@ func startRetentionJob(ctx context.Context, pool *pgxpool.Pool) {
 				{"webhook_deliveries", cfg.WebhookDeliveriesDays,
 					`DELETE FROM webhook_deliveries WHERE delivered_at < NOW() - ($1 || ' days')::INTERVAL AND ctid IN (
 						SELECT ctid FROM webhook_deliveries WHERE delivered_at < NOW() - ($1 || ' days')::INTERVAL LIMIT 1000
-					)`},
-				{"soroban_events", cfg.SorobanEventsDays,
-					`DELETE FROM soroban_events WHERE created_at < NOW() - ($1 || ' days')::INTERVAL AND ctid IN (
-						SELECT ctid FROM soroban_events WHERE created_at < NOW() - ($1 || ' days')::INTERVAL LIMIT 1000
 					)`},
 				// event_outbox additionally requires published = TRUE: an
 				// unpublished row must never be deleted regardless of age,
@@ -768,16 +774,73 @@ func startRetentionJob(ctx context.Context, pool *pgxpool.Pool) {
 		// Run once at startup, then on ticker.
 		run()
 
+		for {
+			select {
+			case <-ctx.Done():
+				// Don't run on exit with locks
+				return
+			case <-ticker.C:
+				run()
+			}
+		}
+	}()
+}
+
+func startSorobanEventRetentionJob(ctx context.Context, pool *pgxpool.Pool, days int) {
+	if days <= 0 {
+		return
+	}
+
+	go func() {
+		ticker := time.NewTicker(eventRetentionInterval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				startedAt := time.Now()
+				deleted, err := pruneSorobanEvents(ctx, pool, days)
+				slog.Info(fmt.Sprintf("[retention] pruned %d events older than %d days in %dms",
+					deleted, days, time.Since(startedAt).Milliseconds()))
+				if deleted > 0 {
+					metrics.RetentionRowsDeletedTotal.WithLabelValues("soroban_events").Add(float64(deleted))
+				}
+				if err != nil && ctx.Err() == nil {
+					slog.Warn("retention: soroban_events cleanup failed", "err", err)
+				}
+			}
+		}
+	}()
+}
+
+func pruneSorobanEvents(ctx context.Context, pool *pgxpool.Pool, days int) (int64, error) {
+	var totalDeleted int64
 	for {
-		select {
-		case <-ctx.Done():
-			// Don't run on exit with locks
-			return
-		case <-ticker.C:
-			run()
+		if err := ctx.Err(); err != nil {
+			return totalDeleted, err
+		}
+
+		tag, err := pool.Exec(ctx,
+			`DELETE FROM soroban_events
+			 WHERE id IN (
+			     SELECT id FROM soroban_events
+			     WHERE ledger_timestamp < NOW() - ($1 || ' days')::INTERVAL
+			     LIMIT 1000
+			 )`,
+			fmt.Sprintf("%d", days),
+		)
+		if err != nil {
+			return totalDeleted, err
+		}
+
+		rowsDeleted := tag.RowsAffected()
+		totalDeleted += rowsDeleted
+		if rowsDeleted == 0 {
+			return totalDeleted, nil
 		}
 	}
-	}()
 }
 
 // runUsageRollupCleanup bounds usage_rollup storage by deleting daily buckets
@@ -788,14 +851,13 @@ func runUsageRollupCleanup(ctx context.Context, pool *pgxpool.Pool) {
 	ticker := time.NewTicker(usageRollupCleanupInterval)
 	defer ticker.Stop()
 
+	var cleanupLocked func(context.Context)
 	cleanup := func() {
 		cleanupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		var locked bool
-		if err := pool.QueryRow(cleanupCtx, "SELECT pg_try_advisory_lock(123456789, 103)").Scan(&locked); err != nil || !locked {
-			return
-		}
-		defer pool.Exec(context.Background(), "SELECT pg_advisory_unlock(123456789, 103)")
+		handlers.WithAdvisoryLock(cleanupCtx, pool, 123456789, 103, func() { cleanupLocked(cleanupCtx) })
+	}
+	cleanupLocked = func(cleanupCtx context.Context) {
 		if _, err := pool.Exec(cleanupCtx,
 			`DELETE FROM usage_rollup WHERE period_start < NOW() - $1::interval`,
 			fmt.Sprintf("%d seconds", int64(usageRollupRetention.Seconds())),

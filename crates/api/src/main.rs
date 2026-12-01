@@ -52,8 +52,7 @@ fn init_tracer() -> Option<opentelemetry_sdk::trace::Tracer> {
         .tonic()
         .with_endpoint(endpoint);
     if !insecure {
-        tonic_exporter =
-            tonic_exporter.with_tls_config(tonic::transport::ClientTlsConfig::new());
+        tonic_exporter = tonic_exporter.with_tls_config(tonic::transport::ClientTlsConfig::new());
     }
 
     match opentelemetry_otlp::new_pipeline()
@@ -109,9 +108,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(pool_size, "Database connected via pool");
 
     let redis_url = std::env::var("REDIS_URL").expect("REDIS_URL is required");
-    let redis_manager = redis::Client::open(redis_url)?
-        .get_connection_manager()
-        .await?;
+    let redis_client = redis::Client::open(redis_url)?;
+    let redis_manager = redis_client.get_connection_manager().await?;
     tracing::info!("Redis connected");
 
     let addr: SocketAddr = cfg.grpc_addr.parse()?;

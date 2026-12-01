@@ -269,7 +269,7 @@ func TestIdempotency_RedisValueIsEncryptedAtRest(t *testing.T) {
 // different replica can't decrypt the first attempt's record and mints a
 // second resource — this must refuse to start in production instead.
 func TestValidateIdempotencyEncryptionConfig(t *testing.T) {
-	validKey := "ab0123456789ab0123456789ab0123456789ab0123456789ab0123456789ab"
+	validKey := "ab0123456789ab0123456789ab0123456789ab0123456789ab0123456789abcd"
 
 	cases := []struct {
 		name    string

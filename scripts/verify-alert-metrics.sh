@@ -142,7 +142,11 @@ FUNCS = {
 # than on any process — TridentPodOOMKilled reads
 # kube_pod_container_status_terminated_reason, which no application /metrics
 # endpoint can ever serve, so checking for it here would always fail.
-EXTERNAL_EXPORTER_PREFIXES = ("node_", "pg_", "redis_", "container_", "kube_")
+#
+# trident_database_backup_* is written by scripts/backup.sh to the node
+# exporter's textfile collector when a backup finishes, not served by the API
+# or indexer.
+EXTERNAL_EXPORTER_PREFIXES = ("node_", "pg_", "redis_", "container_", "kube_", "trident_database_backup_")
 
 doc = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
 found = set()
@@ -154,6 +158,8 @@ for group in doc.get("groups") or []:
         expr = str(expr)
         # Drop label selectors — their keys and values are not metric names.
         expr = re.sub(r"\{[^}]*\}", " ", expr)
+        # Drop grouping label lists: `by (failure_class)` names a label.
+        expr = re.sub(r"\b(by|without|on|ignoring|group_left|group_right)\s*\([^)]*\)", " ", expr)
         # Drop range/offset windows, so `[5m:1m]` cannot yield a bare `m:1m`.
         expr = re.sub(r"\[[^\]]*\]", " ", expr)
         for tok in re.findall(r"[a-zA-Z_:][a-zA-Z0-9_:]*", expr):
@@ -232,6 +238,39 @@ fi
 echo "✓ ${#ALERT_NAMES[@]} alert names, all unique"
 echo ""
 
+# The indexer-silence alerts (issue #400) page on the *absence* of a metric
+# rather than on its value, so they are the easiest rules to lose track of:
+# if the rule is renamed or dropped, nothing else in this script notices,
+# because the metric it reads still exists. Assert the names are present
+# exactly once each, so a rename or a stray duplicate fails here rather than
+# in production when the indexer dies and nobody is paged.
+REQUIRED_ALERT_NAMES=(
+  "TridentIndexerHeartbeatStale"
+  "TridentIndexerMetricsMissing"
+)
+MISSING_ALERT_NAMES=()
+for required in "${REQUIRED_ALERT_NAMES[@]}"; do
+  count=$(printf '%s\n' "${ALERT_NAMES[@]}" | grep -cxF "$required" || true)
+  if [ "$count" -eq 0 ]; then
+    MISSING_ALERT_NAMES+=("$required")
+  elif [ "$count" -gt 1 ]; then
+    # Already caught by the duplicate check above, but be explicit.
+    MISSING_ALERT_NAMES+=("$required (defined $count times)")
+  fi
+done
+if [ ${#MISSING_ALERT_NAMES[@]} -gt 0 ]; then
+  echo "FAILURE: required indexer-silence alert(s) missing or duplicated:" >&2
+  for name in "${MISSING_ALERT_NAMES[@]}"; do
+    echo "  - $name" >&2
+  done
+  echo "" >&2
+  echo "These alerts fire when the indexer stops polling or stops being" >&2
+  echo "scraped (issue #400). Without them a dead indexer looks healthy." >&2
+  exit 1
+fi
+echo "✓ required indexer-silence alerts present: ${REQUIRED_ALERT_NAMES[*]}"
+echo ""
+
 REFERENCED_METRICS=()
 for alert_file in "${ALERT_FILES[@]}"; do
   if [ ! -f "$alert_file" ]; then
@@ -267,6 +306,19 @@ for metric in "${REFERENCED_METRICS[@]}"; do
     MISSING_METRICS+=("$metric")
   fi
 done
+
+# The heartbeat alerts read trident_indexer_last_poll_timestamp_seconds. If
+# the indexer stops exporting it, `absent()` fires forever and the alert is
+# noise; if it is renamed, the alert never fires at all. Either way the rule
+# has drifted from the emitted metric, so check it explicitly even though it
+# is already covered by the referenced-metrics pass above.
+HEARTBEAT_METRIC="trident_indexer_last_poll_timestamp_seconds"
+if printf '%s\n' "$EMITTED_METRICS" | grep -qxF "$HEARTBEAT_METRIC"; then
+  echo "✓ $HEARTBEAT_METRIC (heartbeat metric present)"
+else
+  echo "✗ $HEARTBEAT_METRIC (NOT FOUND in live /metrics)"
+  MISSING_METRICS+=("$HEARTBEAT_METRIC")
+fi
 
 echo ""
 if [ ${#MISSING_METRICS[@]} -eq 0 ]; then

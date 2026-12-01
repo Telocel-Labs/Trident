@@ -612,8 +612,8 @@ mod tests {
         sqlx::query(
             "INSERT INTO soroban_events
                (id, contract_id, ledger_sequence, ledger_timestamp, transaction_hash,
-                event_index, event_type, topics, data)
-             VALUES (gen_random_uuid(), $1, $2, NOW(), $3, $4, 'contract', '[]', '{}')",
+                event_index, event_type, topics, data, network)
+             VALUES (gen_random_uuid(), $1, $2, NOW(), $3, $4, 'contract', '[]', '{}', 'testnet')",
         )
         .bind(contract)
         .bind(ledger as i64)

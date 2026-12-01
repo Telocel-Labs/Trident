@@ -371,21 +371,22 @@ type LivenessResponse struct {
 }
 
 type ReadyChecks struct {
-	// "ok" or "error: <message>"       
-	GrpcAPI                      string `json:"grpc_api"`
-	// "ok" or "error: <message>"       
-	Postgres                     string `json:"postgres"`
-	// "ok" or "error: <message>"       
-	Redis                        string `json:"redis"`
+	// Required dependency. "unavailable" fails readiness.                                     
+	GrpcAPI                                                                            GrpcAPI `json:"grpc_api"`
+	// Required dependency. "unavailable" fails readiness.                                     
+	Postgres                                                                           GrpcAPI `json:"postgres"`
+	// Optional dependency (middlewares fail open). "degraded" does not fail readiness.        
+	Redis                                                                              Redis   `json:"redis"`
 }
 
 type ReadyResponse struct {
-	Checks                                                                                  ReadyChecks         `json:"checks"`
-	// Ledgers behind chain tip, from system_state. Null when Postgres is unreachable or the                    
-	// chain-tip cache hasn't been populated yet.                                                               
-	IndexerLag                                                                              int64               `json:"indexer_lag"`
-	// "degraded" when any dependency check in `checks` failed.                                                 
-	Status                                                                                  ReadyResponseStatus `json:"status"`
+	Checks                                                                                      ReadyChecks `json:"checks"`
+	// Ledgers behind chain tip, from system_state. Null when Postgres is unreachable or the                
+	// chain-tip cache hasn't been populated yet.                                                           
+	IndexerLag                                                                                  int64       `json:"indexer_lag"`
+	// "degraded" when any dependency check in `checks` failed. The HTTP status is 503 only when            
+	// a required dependency failed.                                                                        
+	Status                                                                                      Redis       `json:"status"`
 }
 
 type TokenMetadataResponse struct {
@@ -543,15 +544,26 @@ const (
 type LivenessResponseStatus string
 
 const (
-	PurpleOk LivenessResponseStatus = "ok"
+	StatusOk LivenessResponseStatus = "ok"
 )
 
-// "degraded" when any dependency check in `checks` failed.
-type ReadyResponseStatus string
+// Required dependency. "unavailable" fails readiness.
+type GrpcAPI string
 
 const (
-	Degraded ReadyResponseStatus = "degraded"
-	FluffyOk ReadyResponseStatus = "ok"
+	GrpcAPIOk          GrpcAPI = "ok"
+	GrpcAPIUnavailable GrpcAPI = "unavailable"
+)
+
+// Optional dependency (middlewares fail open). "degraded" does not fail readiness.
+//
+// "degraded" when any dependency check in `checks` failed. The HTTP status is 503 only when
+// a required dependency failed.
+type Redis string
+
+const (
+	Degraded Redis = "degraded"
+	RedisOk  Redis = "ok"
 )
 
 type WebhookReplayResponseStatus string

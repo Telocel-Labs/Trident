@@ -147,7 +147,7 @@ Variables marked **REQUIRED** must be set before the service starts. Variables m
 | `RETENTION_AUDIT_LOG_DAYS`     | OPTIONAL | integer | `90`    | Days to retain audit log rows. |
 | `RETENTION_PARSE_ERRORS_DAYS`  | OPTIONAL | integer | `30`    | Days to retain parse error rows. |
 | `RETENTION_WEBHOOK_DELIVERIES_DAYS`| OPTIONAL | integer | `30` | Days to retain webhook delivery rows. |
-| `RETENTION_SOROBAN_EVENTS_DAYS`| OPTIONAL | integer | `0`     | Days to retain Soroban event rows. `0` = no pruning (unlimited retention). |
+| `EVENT_RETENTION_DAYS`         | OPTIONAL | integer | `0`     | Days to retain Soroban event rows by ledger timestamp. `0` disables pruning; otherwise the Go API deletes rows in batches every 6 hours. |
 
 ### Webhook delivery
 
@@ -155,6 +155,19 @@ Variables marked **REQUIRED** must be set before the service starts. Variables m
 |--------------------------|----------|---------|----------------------|-------------|
 | `WEBHOOK_CONSUMER_GROUP` | OPTIONAL | string  | `trident-webhooks`   | Redis Stream consumer group for the webhook delivery worker. |
 | `WEBHOOK_CONSUMER_NAME`  | OPTIONAL | string  | `webhook-worker`     | Redis Stream consumer name. |
+| `WEBHOOK_DELIVERY_WORKERS` | OPTIONAL | integer | `16` | Delivery worker pool size. |
+| `WEBHOOK_RETRY_BASE_SECONDS` | OPTIONAL | integer | `10` | First retry delay; doubles on each failed attempt. |
+| `WEBHOOK_RETRY_MAX_BACKOFF_SECONDS` | OPTIONAL | integer | `3600` | Maximum delay between retries. |
+| `WEBHOOK_RETRY_WINDOW_HOURS` | OPTIONAL | integer | `24` | Hours a delivery is retried before it is dead-lettered. See the [webhook guide](/webhooks). |
+
+### Indexer status thresholds
+
+| Variable | Required | Type | Default | Description |
+|----------|----------|------|---------|-------------|
+| `POLL_INTERVAL_CEILING_MS` | OPTIONAL | integer | `5000` | Set to the indexer's value so the defaults below track its slowest poll interval. |
+| `INDEXER_STALL_THRESHOLD_SECONDS` | OPTIONAL | integer | `max(60, 5 x ceiling)` | Seconds without a poll before `GET /v1/stats/indexer` reports `stalled`. |
+| `INDEXER_LAG_THRESHOLD_LEDGERS` | OPTIONAL | integer | `ceil(ceiling / close time) + 10`, min 10 | Ledger lag above which the status is `lagging`. |
+| `LEDGER_CLOSE_SECONDS` | OPTIONAL | number | `5.5` | Average ledger close time for the lag-seconds fallback. |
 
 ### Request body limits and abuse protection
 
@@ -163,7 +176,8 @@ Variables marked **REQUIRED** must be set before the service starts. Variables m
 | `MAX_IN_FLIGHT_REQUESTS`  | OPTIONAL | integer | `500`       | Global concurrency cap. Requests beyond this many in-flight get `503`. |
 | `PER_IP_RATE_LIMIT_RPS`   | OPTIONAL | integer | `20`        | Per-IP sliding-window request limit, applied before auth. |
 | `PER_IP_RATE_LIMIT_WINDOW_MS`| OPTIONAL | integer | `1000`   | Window (ms) for the per-IP rate limit. |
-| `TRUSTED_PROXY_ENABLED`   | OPTIONAL | boolean | `false`     | Set `true` only when behind the nginx reverse proxy. Resolves client IP from `X-Forwarded-For`. Do NOT enable if untrusted clients can reach the API directly. |
+| `TRUSTED_PROXY_ENABLED`   | OPTIONAL | boolean | `false`     | Set `true` only when behind Fly's edge or the nginx reverse proxy. Resolves client IP from `Fly-Client-IP` or, falling back, `X-Forwarded-For` (walked past `TRUSTED_PROXY_CIDRS` only). Do NOT enable if untrusted clients can reach the API directly. |
+| `TRUSTED_PROXY_CIDRS`     | OPTIONAL | string  | unset       | Comma-separated CIDRs of proxies allowed to be walked past in `X-Forwarded-For`, e.g. `10.0.0.0/8`. Not needed on Fly. |
 
 ### Profiling
 

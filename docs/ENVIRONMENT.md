@@ -36,6 +36,8 @@ description is accurate. Keep this file honest by hand.
 | `REQUIRE_TESTNET_CORRECTNESS` | Optional (test-only) | unset | Testnet correctness suite | When set, a missing `TESTNET_RPC_URL` is a hard test failure instead of a silent skip, so the scheduled job cannot report green without testing. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | Optional | empty (tracing disabled) | indexer, grpc-api, go-api | OTLP gRPC endpoint for distributed tracing (issue #81). |
 | `OTEL_SAMPLING_RATIO` | Optional | `0.1` | indexer, grpc-api, go-api | Fraction of traces sampled. |
+| `OTEL_EXPORTER_OTLP_INSECURE` | Optional | `false` | indexer, grpc-api, go-api | `true` sends traces to the collector over plaintext. Default is TLS; only opt out for a local collector sidecar. |
+| `OTEL_EXPORTER_OTLP_HEADERS` | Optional | empty | indexer, grpc-api, go-api | Comma-separated `key=value` headers sent to the collector, e.g. an auth token. Treat as a secret. |
 | `TOKIO_CONSOLE_ENABLED` | Optional | `false` | indexer | Enables `tokio-console` diagnostics (only takes effect when built with the `tokio-console` cargo feature). |
 
 ## Indexer (`crates/indexer`)
@@ -43,6 +45,7 @@ description is accurate. Keep this file honest by hand.
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `STELLAR_RPC_URL` | Required unless `STELLAR_RPC_URLS` set | — | Single Soroban RPC endpoint. |
+| `ADMIN_TOKEN` | Optional | empty (admin routes disabled) | Bearer token for the health server's `/admin/dead-letter` routes (issue #764). Treat as a secret. |
 | `STELLAR_RPC_URLS` | Optional | — | Prioritised, comma-separated RPC endpoints for failover; overrides `STELLAR_RPC_URL` (which stays valid as a single-value alias). |
 | `STELLAR_RPC_HEADERS` | Optional | none | JSON object of HTTP headers sent with **every** RPC request, for providers that authenticate by header (issue #735), e.g. `{"Authorization":"Bearer …","x-api-key":"…"}`. Values are secrets: they are never logged, and a malformed spec fails startup naming the header only. |
 | `STELLAR_RPC_HEADERS_<N>` | Optional | none | JSON object of headers for endpoint `N` (0-based, matching `STELLAR_RPC_URLS`), merged over `STELLAR_RPC_HEADERS` by name. An index with no matching endpoint is a startup error. Also read by the backfill worker (`STELLAR_RPC_HEADERS_0`) and the Go API, which call a single endpoint. |
@@ -139,6 +142,9 @@ guessing would silently derive wrong SAC contract ids.
 |---|---|---|---|
 | `API_GRPC_ADDR` | Required | — | Address of the upstream Rust gRPC API, as validated by `services/api/config`. **Known inconsistency**: `services/api/main.go` currently dials the gRPC backend using a *different*, directly-read var, `GRPC_ADDR` (falling back to `localhost:5000`), not `config.APIGrpcAddr`. `helm/trident/values.yaml`'s `goApi.env` sets `GRPC_ADDR` (matching what `main.go` actually uses); `.env.example` documents `API_GRPC_ADDR` (matching `config.go`, which is validated at startup but whose value is otherwise unused by `main.go`). Until this is unified, set both to the same value locally and in any custom Helm overrides. |
 | `PORT` | Optional | `3000` | HTTP listen port. |
+| `QUOTA_FREE_DAILY` / `QUOTA_FREE_MONTHLY` | Optional | `10000` / `100000` | Daily and monthly request quotas for the free tier (issue #758). `0` means unlimited. Over-quota requests get 429 `QUOTA_EXCEEDED`. |
+| `QUOTA_PRO_DAILY` / `QUOTA_PRO_MONTHLY` | Optional | `1000000` / `20000000` | Same, for the pro and standard tiers. |
+| `QUOTA_INTERNAL_DAILY` / `QUOTA_INTERNAL_MONTHLY` | Optional | `0` / `0` | Same, for the internal tier. Unlimited by default. |
 | `GO_API_DB_POOL_SIZE` | Optional | `5` | Postgres pool size for this service (per replica). |
 | `PGBOUNCER_ADMIN_URL` | Optional | — | PgBouncer admin console connection for `GET /v1/admin/db`. |
 | `ADMIN_API_KEY` | Optional | empty (admin endpoints disabled) | Shared secret for `X-Admin-Key`, gating `/v1/admin/*`. |
@@ -159,11 +165,12 @@ guessing would silently derive wrong SAC contract ids.
 | `PER_IP_RATE_LIMIT_RPS` | Optional | `20` | Pre-auth per-IP request limit, applied before any API key is checked (issue #318). |
 | `PER_IP_RATE_LIMIT_WINDOW_MS` | Optional | `1000` | Window for `PER_IP_RATE_LIMIT_RPS`. |
 | `MAX_IN_FLIGHT_REQUESTS` | Optional | `500` | Global concurrency cap; requests beyond it are shed rather than queued. |
-| `TRUSTED_PROXY_ENABLED` | Optional | `false` | **Security-sensitive.** When `true`, the per-IP limiter attributes requests to the last hop in `X-Forwarded-For` instead of the TCP peer. Only enable when the API sits behind a proxy that *appends* to XFF (as `docker/nginx/nginx.conf` does) and is not directly reachable. Enabling it on a directly-reachable API lets any client forge its own source IP and bypass per-IP limiting. |
+| `TRUSTED_PROXY_ENABLED` | Optional | `false` | **Security-sensitive.** When `true`, the per-IP limiter resolves the client IP from `Fly-Client-IP` (only when running on Fly, detected by `FLY_APP_NAME`; Fly's edge overwrites it) or, falling back, by walking `X-Forwarded-For` from the right, skipping hops inside `TRUSTED_PROXY_CIDRS` (issue #779). Only enable when the API sits behind a proxy that *appends* to XFF (as `docker/nginx/nginx.conf` does) or behind Fly's edge, and is not directly reachable. Enabling it on a directly-reachable API with no `TRUSTED_PROXY_CIDRS` set lets any client forge its own source IP and bypass per-IP limiting. |
+| `TRUSTED_PROXY_CIDRS` | Optional | unset (trust only the last XFF hop) | Comma-separated CIDRs (e.g. `10.0.0.0/8,172.16.0.0/12`) of proxies allowed to be walked past in `X-Forwarded-For`. The immediate TCP peer must itself be inside one of these CIDRs or XFF is ignored outright. Required to get real per-client buckets behind more than one proxy hop (e.g. a cloud LoadBalancer in front of nginx); has no effect on the `Fly-Client-IP` path. |
 | `RETENTION_AUDIT_LOG_DAYS` | Optional | `90` | Days to retain audit log rows. |
 | `RETENTION_PARSE_ERRORS_DAYS` | Optional | `30` | Days to retain parse-error rows. |
 | `RETENTION_WEBHOOK_DELIVERIES_DAYS` | Optional | `30` | Days to retain webhook delivery records. |
-| `RETENTION_SOROBAN_EVENTS_DAYS` | Optional | `0` (disabled) | Days to retain Soroban events; `0` disables pruning. |
+| `EVENT_RETENTION_DAYS` | Optional | `0` (disabled) | Days to retain Soroban events by ledger timestamp; `0` disables pruning. When enabled, events are deleted in batches every 6 hours. |
 | `RETENTION_EVENT_OUTBOX_DAYS` | Optional | `7` | Days to retain *published* event_outbox rows (issue #604). An unpublished row (`published = FALSE`) is never eligible regardless of age. |
 | `PPROF_ENABLED` | Optional | `false` | Enables the internal-only pprof profiling server. Never exposed publicly — bind it to loopback/localhost only. |
 | `PPROF_ADDR` | Optional | `127.0.0.1:6060` | Bind address for the pprof server, when enabled. |

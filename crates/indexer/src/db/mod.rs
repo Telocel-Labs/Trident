@@ -334,9 +334,7 @@ where
     }
 
     let cols = EventColumns::build(events)?;
-    let networks: Vec<String> = std::iter::repeat(network.to_string())
-        .take(events.len())
-        .collect();
+    let networks: Vec<String> = std::iter::repeat_n(network.to_string(), events.len()).collect();
 
     sqlx::query(
         r#"
@@ -705,33 +703,35 @@ pub async fn load_contract_specs(
         .collect())
 }
 
-/// Latest persisted value for a single contract-storage key, if any (issue
-/// #270). Used to detect whether a freshly observed value has changed before
-/// writing a new snapshot row.
-pub async fn get_latest_storage_value(
+/// Fetch the latest storage value for multiple keys in a single query (issue #724).
+pub async fn get_latest_storage_values(
     pool: &PgPool,
     contract_id: &str,
     network: &str,
-    storage_key: &str,
-) -> Result<Option<serde_json::Value>, TridentError> {
-    let row: Option<(Option<serde_json::Value>,)> = sqlx::query_as(
+    storage_keys: &[String],
+) -> Result<std::collections::HashMap<String, Option<serde_json::Value>>, TridentError> {
+    if storage_keys.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+
+    let rows: Vec<(String, Option<serde_json::Value>)> = sqlx::query_as(
         r#"
-        SELECT value_json FROM contract_storage_snapshots
-        WHERE contract_id = $1 AND network = $2 AND storage_key = $3
-        ORDER BY ledger_sequence DESC
-        LIMIT 1
+        SELECT DISTINCT ON (storage_key) storage_key, value_json
+        FROM contract_storage_snapshots
+        WHERE contract_id = $1 AND network = $2 AND storage_key = ANY($3)
+        ORDER BY storage_key, ledger_sequence DESC
         "#,
     )
     .bind(contract_id)
     .bind(network)
-    .bind(storage_key)
-    .fetch_optional(pool)
+    .bind(storage_keys)
+    .fetch_all(pool)
     .await
     .map_err(|e| {
-        TridentError::storage(anyhow::Error::new(e).context("get_latest_storage_value"))
+        TridentError::storage(anyhow::Error::new(e).context("get_latest_storage_values"))
     })?;
 
-    Ok(row.and_then(|(v,)| v))
+    Ok(rows.into_iter().collect())
 }
 
 /// One contract-storage snapshot row, ready to persist (issue #270).
@@ -1106,7 +1106,7 @@ pub async fn close_filled_backfill_jobs(
 /// same `system_state` table and schema — migration 0033 copies the
 /// pre-existing single row's value into the namespaced key for whichever
 /// network the deployment was already running, so no position is lost.
-fn cursor_key(network: &str) -> String {
+pub fn cursor_key(network: &str) -> String {
     format!("latest_ledger_cursor:{network}")
 }
 
@@ -1255,6 +1255,7 @@ pub async fn handle_reorg_rollback(
 ///
 /// Returns `Ok(true)` if the hashes match (or no stored hash exists),
 /// `Ok(false)` if a reorg is detected (hash mismatch), or an error on DB failure.
+#[allow(dead_code)]
 pub async fn check_ledger_reorg(
     pool: &PgPool,
     sequence: u64,
@@ -1280,6 +1281,7 @@ pub async fn check_ledger_reorg(
 
 /// Rewind the cursor to `target` and delete all ledger metadata and events
 /// at sequences > `target`. Used to undo a reorg.
+#[allow(dead_code)]
 pub async fn rewind_cursor(pool: &PgPool, target: u64) -> Result<(), TridentError> {
     let mut tx = pool
         .begin()
@@ -2000,6 +2002,14 @@ mod tests {
     use serde_json::json;
     use trident_common::{EventType, SorobanEvent};
 
+    #[test]
+    fn cursor_key_format_matches_contract() {
+        assert_eq!(cursor_key("mainnet"), "latest_ledger_cursor:mainnet");
+        assert_eq!(cursor_key("testnet"), "latest_ledger_cursor:testnet");
+        assert_eq!(cursor_key("futurenet"), "latest_ledger_cursor:futurenet");
+        assert_eq!(cursor_key("sandbox"), "latest_ledger_cursor:sandbox");
+    }
+
     fn make_event(contract_id: &str, ledger_sequence: u64, event_index: u32) -> SorobanEvent {
         SorobanEvent {
             contract_id: contract_id.to_string(),
@@ -2499,7 +2509,7 @@ mod tests {
             .await
             .expect("cleanup failed");
 
-        insert_events_batch(&pool, "mainnet", &[event.clone()])
+        insert_events_batch(&pool, "mainnet", std::slice::from_ref(&event))
             .await
             .expect("insert failed");
 
@@ -2536,13 +2546,14 @@ mod tests {
         };
         let pool = PgPool::connect(&db_url).await.unwrap();
 
-        // Different contract_id so the two rows land under different
-        // deterministic ids (`event_uuid` hashes contract_id in) and never
+        // Different raw_event_index so the two rows land under different
+        // deterministic ids (`event_uuid` hashes raw_event_index in) and never
         // collide on the partitioned primary key; same transaction_hash and
         // event_index is what actually exercises the network-scoped natural
         // key below.
         let mainnet_event = make_event("CNETDUAL_MAINNET", 88, 1);
-        let testnet_event = make_event("CNETDUAL_TESTNET", 88, 1);
+        let mut testnet_event = make_event("CNETDUAL_TESTNET", 88, 1);
+        testnet_event.raw_event_index = 2;
         assert_eq!(
             mainnet_event.transaction_hash,
             testnet_event.transaction_hash
@@ -2560,10 +2571,10 @@ mod tests {
             .await
             .expect("cleanup failed");
 
-        insert_events_batch(&pool, "mainnet", &[mainnet_event.clone()])
+        insert_events_batch(&pool, "mainnet", std::slice::from_ref(&mainnet_event))
             .await
             .expect("mainnet insert failed");
-        insert_events_batch(&pool, "testnet", &[testnet_event.clone()])
+        insert_events_batch(&pool, "testnet", std::slice::from_ref(&testnet_event))
             .await
             .expect("testnet insert failed");
 
@@ -4122,7 +4133,9 @@ mod tests {
             .await
             .unwrap();
 
-        let pending = list_pending_failed_events(&pool, "testnet", 1000).await.unwrap();
+        let pending = list_pending_failed_events(&pool, "testnet", 1000)
+            .await
+            .unwrap();
         assert!(
             pending.iter().any(|row| row.id == id.0),
             "freshly dead-lettered row must be listed as pending"
@@ -4131,7 +4144,9 @@ mod tests {
         let outcome = replay_failed_event(&pool, id.0, "testnet").await.unwrap();
         assert_eq!(outcome, ReplayOutcome::Replayed);
 
-        let pending_after = list_pending_failed_events(&pool, "testnet", 1000).await.unwrap();
+        let pending_after = list_pending_failed_events(&pool, "testnet", 1000)
+            .await
+            .unwrap();
         assert!(
             !pending_after.iter().any(|row| row.id == id.0),
             "replayed row must no longer be listed as pending"

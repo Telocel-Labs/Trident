@@ -181,7 +181,14 @@ grpcApi:
     # See migrations.image.tag above for why this defaults to empty rather
     # than "latest" (issue #622).
     tag: ""
-  replicaCount: 1
+  # Multi-replica by default (issue #765): the gRPC API is a long-lived
+  # HTTP/2 connection target for every REST read the Go API serves
+  # (/v1/events, /v1/events/{id}, batch) and for the Go API's own readiness
+  # check, so a single pod made a node drain, OOM kill or rollout take out
+  # every one of those at once. Unlike the indexer (replicaCount: 1 above,
+  # by design — one stateful poll loop), this service is stateless and
+  # horizontally scalable like goApi.
+  replicaCount: 2
   service:
     port: 5000
   env:
@@ -217,6 +224,21 @@ grpcApi:
   affinity: {}
   # Matches the `USER trident` (uid 1001) added to crates/api/Dockerfile.
   securityContextUid: 1001
+  # Keep at least this many gRPC API pods up through a voluntary disruption
+  # (node drain, rollout) — mirrors goApi.podDisruptionBudget below.
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+  # Spread replicas across nodes for the same reason as goApi below.
+  topologySpreadConstraints:
+    enabled: true
+    maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+  hpa:
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
 
 # ---------------------------------------------------------------------------
 # Go API — configurable replicas with HPA
@@ -234,12 +256,23 @@ goApi:
     PORT: "3000"
     GRPC_ADDR: "trident-grpc-api:5000"
     METRICS_PORT: "9091"
+    # The Go API is only reachable through the in-cluster nginx deployment,
+    # which appends its peer address to X-Forwarded-For. With no
+    # trustedProxyCIDRs the API uses that last hop only, which a client
+    # cannot forge (issue #779).
+    TRUSTED_PROXY_ENABLED: "true"
+    EVENT_RETENTION_DAYS: "0"
   # Internal Prometheus metrics server (METRICS_PORT, issue #58), separate
   # from the public API port and from the legacy /metrics route mounted on
   # it. Exposed as its own container/Service port so a ServiceMonitor can
   # scrape it without also exposing it on the public-facing port (issue
   # #768). Must match goApi.env.METRICS_PORT above.
   metricsPort: 9091
+  # CIDRs of the proxies in front of nginx (e.g. an ingress controller) whose
+  # X-Forwarded-For hops may be skipped. Leave empty unless every address in
+  # these ranges is a proxy you run: trusting all RFC1918 space also skips a
+  # load balancer's SNAT hop, which hands the bucket to a client-written XFF.
+  trustedProxyCIDRs: []
   hpa:
     minReplicas: 2
     maxReplicas: 10
@@ -259,15 +292,18 @@ goApi:
   # the gRPC backend concurrently with a 3s-per-dependency timeout in the
   # handler (services/api/handlers/health.go) — timeoutSeconds here must
   # exceed that, or the probe itself times out before a legitimately slow
-  # (but healthy) dependency check can complete.
+  # (but healthy) dependency check can complete. Only Postgres and the gRPC
+  # backend fail readiness; a Redis failure is reported as "degraded" with a
+  # 200 (issue #758), so a Redis blip does not empty the Service.
   readinessProbe:
     httpGet:
       path: /v1/ready
       port: 3000
     initialDelaySeconds: 5
     periodSeconds: 5
-    # Stricter than liveness — pod is removed from rotation faster
-    failureThreshold: 1
+    # Tolerate transient Postgres/gRPC blips: 3 consecutive failures at a 5s
+    # period (~15s) before the pod leaves rotation.
+    failureThreshold: 3
     timeoutSeconds: 4
   # Grace period must be >= the bounded shutdown window in main.go so SIGTERM
   # drains in-flight requests before K8s force-kills the pod (issue #233).
@@ -308,8 +344,18 @@ nginx:
   enabled: true
   image:
     repository: nginx
-    tag: "1.25-alpine"
-  replicaCount: 1
+    # Pinned by tag + digest (issue #766), not a floating tag: 1.25-alpine's
+    # release line is EOL, and #303 already requires every image in this
+    # chart to be digest-pinned. 1.27-alpine is nginx's current stable
+    # mainline; re-pin both fields together when Renovate (or a manual bump)
+    # moves to a newer release.
+    tag: "1.27-alpine"
+    digest: "sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10"
+  # Multi-replica by default (issue #766): nginx is the single public entry
+  # point in front of the Go API, so one replica is a single point of
+  # failure, and (together with the old minAvailable: 1 PDB below) made
+  # every voluntary eviction of that one pod impossible.
+  replicaCount: 2
   service:
     type: LoadBalancer
     port: 80
@@ -339,12 +385,22 @@ nginx:
   affinity: {}
   # The official nginx:alpine image's built-in `nginx` user/group.
   securityContextUid: 101
-  # Only rendered when nginx.replicaCount > 1 — with the default single
-  # replica, minAvailable: 1 would forbid any voluntary eviction at all
-  # (nothing left to keep "available" during the disruption).
+  # Spread replicas across nodes for the same reason as goApi/grpcApi.
+  topologySpreadConstraints:
+    enabled: true
+    maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+  # maxUnavailable (not minAvailable) (issue #766): minAvailable: 1 with a
+  # single replica forbade any voluntary eviction at all (nothing left to
+  # keep "available" during the disruption), which blocked `kubectl drain`
+  # and managed node upgrades outright. maxUnavailable: 1 always leaves
+  # `replicaCount - 1` pods up during a voluntary disruption regardless of
+  # how many replicas are configured, so it stays correct even if
+  # replicaCount is scaled further.
   podDisruptionBudget:
     enabled: true
-    minAvailable: 1
+    maxUnavailable: 1
 
 # ---------------------------------------------------------------------------
 # Ingress — use when nginx.enabled is false and a cluster Ingress controller

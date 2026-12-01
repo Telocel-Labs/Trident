@@ -1040,38 +1040,48 @@ class LivenessResponse:
         return result
 
 
+class GrpcAPI(Enum):
+    """Required dependency. "unavailable" fails readiness."""
+
+    OK = "ok"
+    UNAVAILABLE = "unavailable"
+
+
+class Redis(Enum):
+    """Optional dependency (middlewares fail open). "degraded" does not fail readiness.
+    
+    "degraded" when any dependency check in `checks` failed. The HTTP status is 503 only when
+    a required dependency failed.
+    """
+    DEGRADED = "degraded"
+    OK = "ok"
+
+
 @dataclass
 class ReadyChecks:
-    grpc_api: str
-    """"ok" or "error: <message>\""""
+    grpc_api: GrpcAPI
+    """Required dependency. "unavailable" fails readiness."""
 
-    postgres: str
-    """"ok" or "error: <message>\""""
+    postgres: GrpcAPI
+    """Required dependency. "unavailable" fails readiness."""
 
-    redis: str
-    """"ok" or "error: <message>\""""
+    redis: Redis
+    """Optional dependency (middlewares fail open). "degraded" does not fail readiness."""
 
     @staticmethod
     def from_dict(obj: Any) -> 'ReadyChecks':
         assert isinstance(obj, dict)
-        grpc_api = from_str(obj.get("grpc_api"))
-        postgres = from_str(obj.get("postgres"))
-        redis = from_str(obj.get("redis"))
+        grpc_api = GrpcAPI(obj.get("grpc_api"))
+        postgres = GrpcAPI(obj.get("postgres"))
+        redis = Redis(obj.get("redis"))
         return ReadyChecks(grpc_api, postgres, redis)
 
     def to_dict(self) -> dict:
         result: dict = {}
-        result["grpc_api"] = from_str(self.grpc_api)
-        result["postgres"] = from_str(self.postgres)
-        result["redis"] = from_str(self.redis)
+        result["grpc_api"] = to_enum(GrpcAPI, self.grpc_api)
+        result["postgres"] = to_enum(GrpcAPI, self.postgres)
+        result["redis"] = to_enum(Redis, self.redis)
         return result
-
-
-class ReadyResponseStatus(Enum):
-    """"degraded" when any dependency check in `checks` failed."""
-
-    DEGRADED = "degraded"
-    OK = "ok"
 
 
 @dataclass
@@ -1081,22 +1091,24 @@ class ReadyResponse:
     """Ledgers behind chain tip, from system_state. Null when Postgres is unreachable or the
     chain-tip cache hasn't been populated yet.
     """
-    status: ReadyResponseStatus
-    """"degraded" when any dependency check in `checks` failed."""
+    status: Redis
+    """"degraded" when any dependency check in `checks` failed. The HTTP status is 503 only when
+    a required dependency failed.
+    """
 
     @staticmethod
     def from_dict(obj: Any) -> 'ReadyResponse':
         assert isinstance(obj, dict)
         checks = ReadyChecks.from_dict(obj.get("checks"))
         indexer_lag = from_int(obj.get("indexer_lag"))
-        status = ReadyResponseStatus(obj.get("status"))
+        status = Redis(obj.get("status"))
         return ReadyResponse(checks, indexer_lag, status)
 
     def to_dict(self) -> dict:
         result: dict = {}
         result["checks"] = to_class(ReadyChecks, self.checks)
         result["indexer_lag"] = from_int(self.indexer_lag)
-        result["status"] = to_enum(ReadyResponseStatus, self.status)
+        result["status"] = to_enum(Redis, self.status)
         return result
 
 

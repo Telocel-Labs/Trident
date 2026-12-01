@@ -162,4 +162,3 @@ func TestNoRawKeyLeakage(t *testing.T) {
 		}
 	}
 }
-

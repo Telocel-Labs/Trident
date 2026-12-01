@@ -290,3 +290,11 @@ func Shutdown(srv *http.Server) {
 	defer cancel()
 	_ = srv.Shutdown(ctx)
 }
+
+func init() {
+	// Seed each outcome so the alert on this counter has a series from the
+	// first scrape; an empty CounterVec is not exported at all.
+	for _, outcome := range []string{"not_found", "unavailable", "expired"} {
+		AuthKeyLookupFailuresTotal.WithLabelValues(outcome).Add(0)
+	}
+}

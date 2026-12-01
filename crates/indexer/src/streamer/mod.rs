@@ -32,7 +32,9 @@ use trident_common::{Severity, TridentError};
 use crate::{
     alerting::{AlertContext, Alerter},
     config::Config,
-    db, metrics,
+    db,
+    liveness::Heartbeat,
+    metrics,
     parser::Parser,
     poll::{apply_degraded_backoff, AdaptivePoll, AdaptivePollConfig},
     rpc::{filters::build_event_filters, retry_strategy, FilterPlan, RpcClient, RpcHttpSettings},
@@ -261,9 +263,11 @@ impl Streamer {
                 Ok(())
             }
             Err(e) => {
-                // Non-fatal: keep the existing filter, log the error.
-                tracing::warn!(error = %e, "Failed to refresh contract filter; keeping existing");
-                Ok(())
+                // Non-fatal for the poll loop, but not a success: the existing
+                // filter is preserved and the failure is propagated so the
+                // caller can log it and carry on polling (issue #631).
+                metrics::record_poll_failure(metrics::POLL_FAILURE_CONTRACT_FILTER_REFRESH);
+                Err(e)
             }
         }
     }
@@ -330,13 +334,14 @@ impl Streamer {
 
     /// Recover from a `getEvents` rejection reporting that `cursor` predates
     /// the RPC's retained history, by advancing to the oldest ledger the RPC
-    /// still retains (issue #388). Returns the new cursor value.
+    /// still retains plus a window-scaled margin (issues #388, #598, #720).
+    /// Returns the new cursor value.
     ///
-    /// The span strictly between the old `cursor` and the new `floor` is
+    /// The span strictly between the old `cursor` and the new `cursor` is
     /// permanently lost to live polling the moment the cursor jumps — this
     /// records it durably as a `backfill_jobs` row and increments a
     /// dedicated metric before advancing, so the loss is queryable and
-    /// alertable instead of visible only in a log line (issue #598).
+    /// alertable instead of visible only in a log line (issues #598, #720).
     ///
     /// Takes `db`/`network` explicitly (rather than `&self`) so it can be
     /// exercised directly in a test without spinning up a whole `Streamer`.
@@ -345,10 +350,27 @@ impl Streamer {
         network: &str,
         cursor: u64,
         floor: u64,
+        ceiling: u64,
         source_error: &TridentError,
     ) -> u64 {
+        // page_request_params sends `cursor + 1`. Do NOT anchor exactly at
+        // the floor: the floor advances while the loop sleeps between polls,
+        // so an exact anchor is rejected again next cycle and the streamer
+        // chases the retention edge forever without ingesting anything.
+        //
+        // The margin must scale with the window, not be a flat constant. A
+        // public network retains ~120k ledgers, where skipping 60 is nothing;
+        // a fresh CI chain has a few hundred total, where skipping 60
+        // discards most of the history — including, in the E2E suite, the mint
+        // event the test then waits for. 1% of the window bounded to [1, 60]
+        // stays clear of the pruning edge on a live network while giving up
+        // almost nothing on a short chain.
+        let window = ceiling.saturating_sub(floor);
+        let margin = (window / 100).clamp(1, 60);
+        let new_cursor = floor.saturating_sub(1).saturating_add(margin);
+
         let skipped_from = cursor + 1;
-        let skipped_to = floor.saturating_sub(1);
+        let skipped_to = new_cursor;
 
         if skipped_from <= skipped_to {
             let gap = db::LedgerGap {
@@ -366,12 +388,11 @@ impl Streamer {
             metrics::record_retained_floor_ledgers_skipped(skipped_to - skipped_from + 1);
         }
 
-        // page_request_params sends `cursor + 1`, so store floor - 1 to make
-        // the next request anchor exactly at the oldest retained ledger.
-        let new_cursor = floor.saturating_sub(1);
         tracing::warn!(
             error = %source_error,
             retained_floor = floor,
+            retained_ceiling = ceiling,
+            margin,
             cursor = new_cursor,
             skipped_from,
             skipped_to,
@@ -382,7 +403,11 @@ impl Streamer {
 
     /// Start the polling loop. Runs until `shutdown` is cancelled, always
     /// finishing the current `poll_once` before stopping (never mid-batch).
-    pub async fn run(&mut self, shutdown: CancellationToken) -> Result<(), TridentError> {
+    pub async fn run(
+        &mut self,
+        shutdown: CancellationToken,
+        heartbeat: Heartbeat,
+    ) -> Result<(), TridentError> {
         tracing::info!(network = %self.config.network, "Streamer started");
         tracing::info!(
             poll_interval_floor_ms = self.config.poll_interval_floor.as_millis() as u64,
@@ -421,8 +446,12 @@ impl Streamer {
 
             // Dead-man's-switch: ticks once per loop iteration regardless of
             // poll outcome, so Prometheus can alert on a hung/crashed process
-            // even when lag itself still looks fine.
+            // even when lag itself still looks fine. `heartbeat` is the same
+            // signal mirrored into process-local state so /readyz can fail
+            // readiness directly, without round-tripping through Prometheus
+            // (issue #764).
             metrics::record_heartbeat();
+            heartbeat.record();
             metrics::set_db_pool_stats(self.db.size(), self.db.num_idle() as u32);
 
             // Periodically refresh the contract allowlist so new contracts
@@ -431,7 +460,14 @@ impl Streamer {
             if self.poll_count.is_multiple_of(FILTER_REFRESH_EVERY_N_POLLS) {
                 // Spec sync reloads the allowlist itself on every pass, so it
                 // needs no coupling to this refresh (issue #725).
-                self.refresh_contract_filter().await?;
+                //
+                // A failed reload keeps the previous filter in effect and is
+                // retried on the next refresh; it is not a reason to halt the
+                // poll loop. Surfaced as a warning and a metric rather than
+                // silently reported as success (issue #631).
+                if let Err(e) = self.refresh_contract_filter().await {
+                    tracing::warn!(error = %e, "Failed to refresh contract filter; keeping existing");
+                }
             }
 
             // Periodically scan for gaps in the processed ledger range and
@@ -494,36 +530,15 @@ impl Streamer {
                                 // starts inside the retained window.
                                 match parse_retained_floor(&e.to_string()) {
                                     Some((floor, ceiling)) if cursor < floor.saturating_sub(1) => {
-                                        // page_request_params sends `cursor + 1`. Do
-                                        // NOT anchor exactly at the floor: the floor
-                                        // advances while the loop sleeps between
-                                        // polls, so an exact anchor is rejected again
-                                        // next cycle and the streamer chases the
-                                        // retention edge forever without ingesting
-                                        // anything.
-                                        //
-                                        // The margin must scale with the window, not
-                                        // be a flat constant. A public network
-                                        // retains ~120k ledgers, where skipping 60 is
-                                        // nothing; a fresh CI chain has a few hundred
-                                        // total, where skipping 60 discards most of
-                                        // the history — including, in the E2E suite,
-                                        // the mint event the test then waits for.
-                                        // 1% of the window bounded to [1, 60] stays
-                                        // clear of the pruning edge on a live network
-                                        // while giving up almost nothing on a short
-                                        // chain.
-                                        let window = ceiling.saturating_sub(floor);
-                                        let margin = (window / 100).clamp(1, 60);
-                                        cursor = floor.saturating_sub(1).saturating_add(margin);
-                                        tracing::warn!(
-                                            error = %e,
-                                            retained_floor = floor,
-                                            retained_ceiling = ceiling,
-                                            margin,
+                                        cursor = Self::recover_retained_floor(
+                                            &self.db,
+                                            &self.config.network,
                                             cursor,
-                                            "startLedger predates the RPC's retained history; advancing to the oldest retained ledger"
-                                        );
+                                            floor,
+                                            ceiling,
+                                            &e,
+                                        )
+                                        .await;
                                     }
                                     _ => {
                                         tracing::warn!(error = %e, "Transient poll failure, will retry next interval");
@@ -601,6 +616,7 @@ impl Streamer {
         let resp = match self.rpc.get_transaction(tx_hash).await {
             Ok(resp) => resp,
             Err(e) => {
+                metrics::record_poll_failure(metrics::POLL_FAILURE_GET_TRANSACTION);
                 tracing::warn!(
                     tx_hash,
                     error = %e,
@@ -611,6 +627,7 @@ impl Streamer {
         };
 
         if resp.status == "NOT_FOUND" {
+            metrics::record_poll_failure(metrics::POLL_FAILURE_GET_TRANSACTION_NOT_FOUND);
             tracing::warn!(
                 tx_hash,
                 "getTransaction returned NOT_FOUND for a just-indexed event; skipping invocation metrics"
@@ -621,6 +638,7 @@ impl Streamer {
         let (envelope_xdr, result_xdr) = match (resp.envelope_xdr, resp.result_xdr) {
             (Some(envelope), Some(result)) => (envelope, result),
             _ => {
+                metrics::record_poll_failure(metrics::POLL_FAILURE_GET_TRANSACTION_MISSING_XDR);
                 tracing::warn!(
                     tx_hash,
                     status = %resp.status,
@@ -636,6 +654,7 @@ impl Streamer {
         ) {
             Ok(metrics) => Some(metrics),
             Err(e) => {
+                metrics::record_poll_failure(metrics::POLL_FAILURE_INVOCATION_METRICS_DECODE);
                 tracing::warn!(tx_hash, error = %e, "Failed to decode invocation metrics");
                 None
             }
@@ -675,6 +694,7 @@ impl Streamer {
         {
             Ok(fresh) => fresh,
             Err(e) => {
+                metrics::record_poll_failure(metrics::POLL_FAILURE_TOKEN_METADATA_LOOKUP);
                 tracing::warn!(error = %e, "Failed to load fresh token_metadata contract ids; skipping this cycle's resolution");
                 return;
             }
@@ -688,6 +708,7 @@ impl Streamer {
             let resolution = match token_metadata::resolve(&self.rpc, &contract_id).await {
                 Ok(resolution) => resolution,
                 Err(e) => {
+                    metrics::record_poll_failure(metrics::POLL_FAILURE_TOKEN_METADATA_RESOLVE);
                     tracing::warn!(
                         contract_id = %contract_id,
                         error = %e,
@@ -701,6 +722,7 @@ impl Streamer {
                 db::upsert_token_metadata(&self.db, &contract_id, &self.config.network, &resolution)
                     .await
             {
+                metrics::record_poll_failure(metrics::POLL_FAILURE_TOKEN_METADATA_CACHE);
                 tracing::warn!(
                     contract_id = %contract_id,
                     error = %e,
@@ -918,6 +940,32 @@ impl Streamer {
             self.last_chain_tip = page.latest_ledger;
 
             if page.events.is_empty() {
+                // If the response carries a cursor marking how far the server scanned,
+                // persist progress through empty ranges so lag reflects scanned progress
+                // rather than staying stuck at the last-event ledger (issue #722).
+                if let Some(scanned) = page
+                    .cursor
+                    .as_deref()
+                    .and_then(crate::rpc::parse_ledger_from_cursor)
+                {
+                    if scanned > *cursor {
+                        commit_page_with_fallback(
+                            &self.db,
+                            &[],
+                            &[],
+                            &[],
+                            &[],
+                            &self.config.network,
+                            Some(scanned),
+                            None,
+                            None,
+                            self.config.db_batch_size,
+                        )
+                        .await?;
+                        *cursor = scanned;
+                        metrics::set_ledger_lag(page.latest_ledger.saturating_sub(*cursor) as i64);
+                    }
+                }
                 break;
             }
 
@@ -1036,12 +1084,7 @@ impl Streamer {
                             let errmsg = errmsg.clone();
                             async move {
                                 db::insert_parse_error(
-                                    &db,
-                                    &network,
-                                    ledger_seq,
-                                    event_idx,
-                                    &payload,
-                                    &errmsg,
+                                    &db, &network, ledger_seq, event_idx, &payload, &errmsg,
                                 )
                                 .await
                             }
@@ -1071,7 +1114,8 @@ impl Streamer {
             // operator replay (which shrinks the queue out-of-band) is
             // reflected without restarting the indexer. Best-effort: the
             // gauge is observability, not control flow.
-            if let Ok(depth) = db::count_pending_failed_events(&self.db, &self.config.network).await {
+            if let Ok(depth) = db::count_pending_failed_events(&self.db, &self.config.network).await
+            {
                 metrics::set_persist_dead_letter_backlog(depth);
             }
 
@@ -1082,23 +1126,50 @@ impl Streamer {
             let mut ledger_timestamp = String::new();
             let mut ledger_sequence = 0u64;
 
+            let is_ledger_boundary = page.events.len() < self.config.max_events_per_poll as usize;
+
             if let Some(last) = page.events.last() {
                 let seq: u64 = last.ledger.parse().unwrap_or(*cursor);
-                if seq > *cursor {
-                    next_cursor = Some(seq);
-                    ledger_sequence = seq;
+                // Advance cursor to last_ledger - 1 unless the page is known to end on a ledger boundary (issue #721).
+                let mut advance_to = if is_ledger_boundary {
+                    seq
+                } else {
+                    seq.saturating_sub(1)
+                };
+
+                // If this page ended on a ledger boundary and the RPC returned a cursor
+                // that scanned beyond seq, advance to the scanned progress (issue #722).
+                if is_ledger_boundary {
+                    if let Some(scanned) = page
+                        .cursor
+                        .as_deref()
+                        .and_then(crate::rpc::parse_ledger_from_cursor)
+                    {
+                        if scanned > advance_to {
+                            advance_to = scanned;
+                        }
+                    }
+                }
+
+                if advance_to > *cursor {
+                    next_cursor = Some(advance_to);
+                    ledger_sequence = advance_to;
                     ledger_timestamp = last.ledger_closed_at.clone();
 
                     // Fetch the real ledger hash from getLedgers RPC.
                     // Non-critical: log a warning on failure, store empty string.
-                    ledger_hash = match self.rpc.get_ledger(seq).await {
+                    ledger_hash = match self.rpc.get_ledger(advance_to).await {
                         Ok(Some(h)) => h,
                         Ok(None) => {
-                            tracing::warn!(seq, "getLedgers returned no ledger for sequence");
+                            tracing::warn!(
+                                seq = advance_to,
+                                "getLedgers returned no ledger for sequence"
+                            );
                             String::new()
                         }
                         Err(e) => {
-                            tracing::warn!(seq, error = %e, "getLedgers failed, storing empty hash");
+                            metrics::record_poll_failure(metrics::POLL_FAILURE_GET_LEDGERS);
+                            tracing::warn!(seq = advance_to, error = %e, "getLedgers failed, storing empty hash");
                             String::new()
                         }
                     };
@@ -1141,29 +1212,39 @@ impl Streamer {
                 .collect();
 
             // Per-invocation fee + declared-resource metering for tracked
-            // contracts (issue #266). Every event in `page_events` already
-            // passed the allowlist check above, so this never runs unbounded
-            // index-all fan-out (see docs/contract-invocation-metering.md).
-            //
-            // Two passes over `page_events`: fetching (pass 1) mutates
-            // `tx_metrics`, and building the rows (pass 2) borrows from it —
-            // keeping those separate avoids holding a long-lived immutable
-            // borrow into the map across a later mutable insert.
-            let mut tx_metrics: std::collections::HashMap<
-                &str,
+            // contracts (issue #266), fetched with bounded concurrency (issue #724).
+            let mut tx_metrics: HashMap<
+                String,
                 Option<crate::parser::invocation_metrics::InvocationMetrics>,
-            > = std::collections::HashMap::new();
+            > = HashMap::new();
             let mut invocation_metrics: Vec<db::InvocationMetricRow<'_>> = Vec::new();
             if self.contract_filter.is_some() {
+                let mut unique_hashes: Vec<String> = Vec::new();
+                let mut seen_hashes: HashSet<String> = HashSet::new();
                 for event in &page_events {
-                    if !tx_metrics.contains_key(event.transaction_hash.as_str()) {
-                        let decoded = self.fetch_invocation_metrics(&event.transaction_hash).await;
-                        tx_metrics.insert(event.transaction_hash.as_str(), decoded);
+                    if seen_hashes.insert(event.transaction_hash.clone()) {
+                        unique_hashes.push(event.transaction_hash.clone());
                     }
                 }
 
-                let mut seen_pairs: std::collections::HashSet<(&str, &str)> =
-                    std::collections::HashSet::new();
+                use futures::stream::{self, StreamExt};
+                let concurrency = 16;
+                let streamer = &*self;
+                let fetched_results: Vec<(
+                    String,
+                    Option<crate::parser::invocation_metrics::InvocationMetrics>,
+                )> = stream::iter(unique_hashes)
+                    .map(|tx_hash| async move {
+                        let decoded = streamer.fetch_invocation_metrics(&tx_hash).await;
+                        (tx_hash, decoded)
+                    })
+                    .buffer_unordered(concurrency)
+                    .collect()
+                    .await;
+
+                tx_metrics.extend(fetched_results);
+
+                let mut seen_pairs: HashSet<(&str, &str)> = HashSet::new();
                 for event in &page_events {
                     let pair = (event.contract_id.as_str(), event.transaction_hash.as_str());
                     if !seen_pairs.insert(pair) {
@@ -1219,6 +1300,7 @@ impl Streamer {
                 } else {
                     *cursor
                 };
+
                 for (contract_id, holders) in holders_by_contract {
                     let holder_list: Vec<String> =
                         holders.into_iter().map(str::to_string).collect();
@@ -1231,29 +1313,39 @@ impl Streamer {
                     {
                         Ok(obs) => obs,
                         Err(e) => {
+                            metrics::record_poll_failure(
+                                metrics::POLL_FAILURE_STORAGE_SNAPSHOT_FETCH,
+                            );
                             tracing::warn!(contract_id, error = %e, "Failed to fetch storage snapshot");
                             continue;
                         }
                     };
 
-                    for obs in observations {
-                        let last = db::get_latest_storage_value(
+                    if !observations.is_empty() {
+                        let storage_keys: Vec<String> = observations
+                            .iter()
+                            .map(|obs| obs.storage_key.clone())
+                            .collect();
+                        let latest_values = db::get_latest_storage_values(
                             &self.db,
                             contract_id,
                             &self.config.network,
-                            &obs.storage_key,
+                            &storage_keys,
                         )
                         .await
-                        .unwrap_or(None);
+                        .unwrap_or_default();
 
-                        if last != obs.value_json {
-                            owned_storage_snapshots.push(OwnedStorageSnapshot {
-                                contract_id: contract_id.to_string(),
-                                storage_key: obs.storage_key,
-                                key_json: obs.key_json,
-                                value_json: obs.value_json,
-                                ledger_sequence: snapshot_ledger,
-                            });
+                        for obs in observations {
+                            let last = latest_values.get(&obs.storage_key).cloned().flatten();
+                            if last != obs.value_json {
+                                owned_storage_snapshots.push(OwnedStorageSnapshot {
+                                    contract_id: contract_id.to_string(),
+                                    storage_key: obs.storage_key,
+                                    key_json: obs.key_json,
+                                    value_json: obs.value_json,
+                                    ledger_sequence: snapshot_ledger,
+                                });
+                            }
                         }
                     }
                 }
@@ -1383,6 +1475,7 @@ impl Streamer {
         )
         .await
         {
+            metrics::record_poll_failure(metrics::POLL_FAILURE_HEALTH_STATS_WRITE);
             tracing::warn!(error = %e, "Failed to update health stats");
         }
 
@@ -1418,10 +1511,12 @@ impl Streamer {
                     if let Err(e) =
                         db::set_alert_state(&self.db, &self.config.network, &alert_state).await
                     {
+                        metrics::record_poll_failure(metrics::POLL_FAILURE_ALERT_STATE);
                         tracing::warn!(error = %e, "Failed to persist alert state");
                     }
                 }
                 Err(e) => {
+                    metrics::record_poll_failure(metrics::POLL_FAILURE_ALERT_STATE);
                     tracing::warn!(error = %e, "Failed to read alert state");
                 }
             }
@@ -1883,9 +1978,9 @@ mod tests {
         assert_eq!(recovery_cursor(floor, ceiling), 7);
     }
 
-    /// #598: a retained-floor recovery must durably record the ledgers it
-    /// skips as a backfill_jobs row, not just a log line, so the range is
-    /// queryable and a backfill can target it afterwards.
+    /// #598, #720: a retained-floor recovery must durably record the ledgers it
+    /// skips (including the window-scaled margin) as a backfill_jobs row, not just
+    /// a log line, so the range is queryable and a backfill can target it afterwards.
     #[tokio::test]
     async fn recover_retained_floor_enqueues_the_skipped_range_as_a_backfill_job() {
         let db_url = match std::env::var("TEST_DATABASE_URL") {
@@ -1903,16 +1998,24 @@ mod tests {
 
         let old_cursor = 100u64;
         let floor = 151u64; // RPC retains from 151 onward.
+        let ceiling = 999u64;
         let source_error = TridentError::rpc(anyhow::anyhow!(
             "getEvents: RPC error -32600: startLedger must be within the ledger range: 151 - 999"
         ));
 
-        let new_cursor =
-            Streamer::recover_retained_floor(&pool, &network, old_cursor, floor, &source_error)
-                .await;
+        // Window = 999 - 151 = 848. Margin = (848 / 100).clamp(1, 60) = 8.
+        // new_cursor = 151 - 1 + 8 = 158.
+        let new_cursor = Streamer::recover_retained_floor(
+            &pool,
+            &network,
+            old_cursor,
+            floor,
+            ceiling,
+            &source_error,
+        )
+        .await;
 
-        // floor - 1, so the next poll's cursor + 1 lands exactly on the floor.
-        assert_eq!(new_cursor, 150);
+        assert_eq!(new_cursor, 158);
 
         let row: (i64, i64, String) = sqlx::query_as(
             "SELECT from_ledger, to_ledger, status FROM backfill_jobs WHERE network = $1",
@@ -1922,11 +2025,9 @@ mod tests {
         .await
         .expect("the skipped range must be queryable as a backfill_jobs row");
 
-        // The skipped span is strictly between the old cursor and the new
-        // floor: [101, 150] — ledger 151 itself was never lost, it's where
-        // the next poll resumes.
+        // The skipped span includes the window-scaled margin: [101, 158].
         assert_eq!(row.0, 101, "from_ledger must be old_cursor + 1");
-        assert_eq!(row.1, 150, "to_ledger must be floor - 1");
+        assert_eq!(row.1, 158, "to_ledger must be new_cursor");
         assert_eq!(row.2, "pending");
 
         sqlx::query("DELETE FROM backfill_jobs WHERE network = $1")
@@ -1954,13 +2055,16 @@ mod tests {
         let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
         let network = format!("retainedfloortest-{}", uuid::Uuid::new_v4());
 
-        // cursor = 100, floor = 101: the next poll resumes at exactly 101,
-        // nothing in between was skipped.
+        // cursor = 100, floor = 101, ceiling = 101: window = 0, margin = 1.
+        // new_cursor = 101 - 1 + 1 = 101.
+        // cursor = 100, skipped_from = 101, skipped_to = 101.
+        // If cursor = 100 and new_cursor = 100 (e.g. floor = 100, ceiling = 100 -> new_cursor = 100),
+        // skipped_from = 101, skipped_to = 100 -> nothing skipped.
         let source_error = TridentError::rpc(anyhow::anyhow!(
-            "startLedger must be within the ledger range: 101 - 999"
+            "startLedger must be within the ledger range: 100 - 100"
         ));
         let new_cursor =
-            Streamer::recover_retained_floor(&pool, &network, 100, 101, &source_error).await;
+            Streamer::recover_retained_floor(&pool, &network, 100, 100, 100, &source_error).await;
         assert_eq!(new_cursor, 100);
 
         let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM backfill_jobs WHERE network = $1")
@@ -1971,6 +2075,103 @@ mod tests {
         assert_eq!(
             count.0, 0,
             "no ledgers were skipped, so no job should be enqueued"
+        );
+    }
+
+    /// #720: driving the run loop into a retained-floor error must execute
+    /// recover_retained_floor, inserting a backfill_jobs row for the skipped
+    /// span (including window-scaled margin) and incrementing the metric counter.
+    #[tokio::test]
+    async fn run_loop_retained_floor_recovery_enqueues_backfill_and_increments_metric() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        use metrics_util::MetricKind;
+
+        let (db_url, redis_url) = require_services!();
+        let server = MockServer::start().await;
+
+        // Mock RPC returning retained floor error on getEvents: floor 151, ceiling 999.
+        let error_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {
+                "code": -32600,
+                "message": "startLedger must be within the ledger range: 151 - 999"
+            }
+        });
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(error_body))
+            .mount(&server)
+            .await;
+
+        let mut s = make_streamer(&db_url, &redis_url, server.uri()).await;
+        reset_db(&s.db).await;
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = ::metrics::set_default_local_recorder(&recorder);
+
+        let shutdown = CancellationToken::new();
+        let shutdown_clone = shutdown.clone();
+
+        // Cursor starts at 0. Window = 999 - 151 = 848, margin = 8.
+        // new_cursor = 151 - 1 + 8 = 158.
+        // skipped_from = 0 + 1 = 1, skipped_to = 158.
+        // skipped_count = 158.
+        let run_handle = tokio::spawn(async move {
+            s.run(shutdown_clone, crate::liveness::Heartbeat::new())
+                .await
+        });
+
+        // Poll DB for backfill_jobs row until inserted or timeout.
+        let mut job_found = false;
+        let mut row_data = (0i64, 0i64, String::new());
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Ok(row) = sqlx::query_as::<_, (i64, i64, String)>(
+                "SELECT from_ledger, to_ledger, status FROM backfill_jobs WHERE network = $1",
+            )
+            .bind("testnet")
+            .fetch_one(&sqlx::PgPool::connect(&db_url).await.unwrap())
+            .await
+            {
+                row_data = row;
+                job_found = true;
+                break;
+            }
+        }
+
+        // Cancel the run loop so streamer shuts down cleanly.
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), run_handle).await;
+
+        assert!(
+            job_found,
+            "expected backfill_jobs row to be inserted by run loop"
+        );
+        assert_eq!(
+            row_data.0, 1,
+            "from_ledger should be initial_cursor (0) + 1"
+        );
+        assert_eq!(row_data.1, 158, "to_ledger should be floor - 1 + margin");
+        assert_eq!(row_data.2, "pending");
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        let counter_val = snapshot
+            .iter()
+            .find(|(key, _, _, _)| {
+                key.kind() == MetricKind::Counter
+                    && key.key().name() == metrics::RETAINED_FLOOR_LEDGERS_SKIPPED_TOTAL
+            })
+            .and_then(|(_, _, _, value)| match value {
+                DebugValue::Counter(n) => Some(*n),
+                _ => None,
+            })
+            .unwrap_or(0);
+
+        assert_eq!(
+            counter_val, 158,
+            "metric trident_indexer_retained_floor_ledgers_skipped_total must be incremented by skipped ledgers"
         );
     }
 
@@ -2152,6 +2353,8 @@ mod tests {
             alert_lag_threshold: 200,
             alert_cooldown_minutes: 30,
             health_port: 0,
+            admin_token: None,
+            readiness_heartbeat_stale_secs: 120,
             statement_timeout_ms: 30_000,
             idle_in_transaction_timeout_ms: 60_000,
             token_metadata_refresh_interval: Duration::from_secs(86_400),
@@ -2168,6 +2371,138 @@ mod tests {
     ) -> Streamer {
         let config = test_config(db_url, redis_url, rpc_url);
         Streamer::new(config, db).await.unwrap()
+    }
+
+    /// Build a `Streamer` without any reachable service.
+    ///
+    /// `Streamer::new` loads the contract allowlist first, so a test that
+    /// needs that load to fail cannot go through it. The pool here is lazy and
+    /// points at a closed port: nothing connects until the first query, which
+    /// then fails fast. Used to exercise the refresh failure path (issue #631).
+    fn streamer_with_unreachable_db() -> Streamer {
+        let config = test_config(
+            "postgres://trident:trident@127.0.0.1:1/trident",
+            "redis://127.0.0.1:1",
+            "http://127.0.0.1:1".to_string(),
+        );
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(500))
+            .connect_lazy(&config.database_url)
+            .expect("lazy pool");
+        let rpc = RpcClient::with_endpoints(
+            config.stellar_rpc_urls.clone(),
+            &RpcHttpSettings {
+                connect_timeout: config.rpc_connect_timeout,
+                request_timeout: config.rpc_request_timeout,
+                pool_idle_timeout: config.rpc_pool_idle_timeout,
+                pool_max_idle_per_host: config.rpc_pool_max_idle_per_host,
+                tcp_keepalive: config.rpc_tcp_keepalive,
+                max_calls_per_sec: config.rpc_max_calls_per_sec,
+                headers: Vec::new(),
+                endpoint_headers: (0..config.stellar_rpc_urls.len())
+                    .map(|index| config.rpc_headers.for_endpoint(index))
+                    .collect(),
+            },
+        )
+        .expect("rpc client");
+        let adaptive_poll = AdaptivePoll::new(AdaptivePollConfig {
+            floor: config.poll_interval_floor,
+            ceiling: config.poll_interval_ceiling,
+            high_watermark: config.lag_high_watermark,
+            hysteresis_ledgers: config.poll_hysteresis_ledgers,
+        });
+        let rpc_breaker = CircuitBreaker::new(CircuitBreakerConfig {
+            failure_threshold: config.rpc_breaker_failure_threshold,
+            cooldown: config.rpc_breaker_cooldown,
+        });
+        let alerter = Alerter::from_config(
+            None,
+            config.alert_lag_threshold,
+            config.alert_cooldown_minutes,
+        )
+        .expect("alerter");
+
+        Streamer {
+            parser: Parser::new(config.index_diagnostic),
+            db,
+            rpc: Arc::new(rpc),
+            contract_filter: None,
+            filter_plan: plan_filters(None, &config.topic_filters),
+            poll_count: 0,
+            alerter,
+            last_chain_tip: 0,
+            adaptive_poll,
+            token_contracts: Arc::new(std::sync::RwLock::new(HashSet::new())),
+            rpc_breaker,
+            config,
+        }
+    }
+
+    /// Issue #631: a failed allowlist reload must not report success. The
+    /// previous filter stays in effect (indexing keeps working against the
+    /// old allowlist) and the error is propagated so the poll loop can log it
+    /// and retry next refresh instead of halting.
+    #[tokio::test]
+    async fn refresh_contract_filter_propagates_load_failure_and_keeps_existing_filter() {
+        let mut s = streamer_with_unreachable_db();
+        let existing: HashMap<String, i64> =
+            [("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(), 7i64)]
+                .into_iter()
+                .collect();
+        s.filter_plan = plan_filters(Some(&existing), &s.config.topic_filters);
+        let existing_plan = s.filter_plan.clone();
+        s.contract_filter = Some(existing.clone());
+
+        // Exactly one increment for one failed reload (issue #631): the counter
+        // is recorded at the error branch, and the caller only logs the
+        // propagated error, so the same failure cannot be counted twice. The
+        // recorder is installed before the failure so this single attempt is
+        // the only thing it can observe. A local (thread) recorder keeps the
+        // test independent of the global recorder installed by `install()`.
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let guard = ::metrics::set_default_local_recorder(&recorder);
+
+        let err = s
+            .refresh_contract_filter()
+            .await
+            .expect_err("a failed reload must be propagated, not reported as Ok(())");
+        assert!(
+            !err.to_string().is_empty(),
+            "the propagated error should carry the load failure"
+        );
+        drop(guard);
+
+        assert_eq!(
+            s.contract_filter.as_ref(),
+            Some(&existing),
+            "a failed refresh must leave the previous allowlist intact"
+        );
+        assert_eq!(
+            s.filter_plan, existing_plan,
+            "a failed refresh must leave the previous filter plan intact"
+        );
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        let counted: u64 = snapshot
+            .iter()
+            .filter(|(key, _, _, _)| {
+                key.kind() == metrics_util::MetricKind::Counter
+                    && key.key().name() == metrics::POLL_FAILURES_TOTAL
+                    && key.key().labels().any(|label| {
+                        label.key() == "failure_class"
+                            && label.value() == metrics::POLL_FAILURE_CONTRACT_FILTER_REFRESH
+                    })
+            })
+            .map(|(_, _, _, value)| match value {
+                metrics_util::debugging::DebugValue::Counter(n) => *n,
+                other => panic!("expected a counter, got {other:?}"),
+            })
+            .sum();
+        assert_eq!(
+            counted, 1,
+            "one failed reload must increment contract_filter_refresh exactly once"
+        );
     }
 
     async fn reset_db(pool: &sqlx::PgPool) {
@@ -2866,6 +3201,7 @@ mod tests {
                 batch_size: 100,
                 backlog_alert_threshold: 1_000,
                 stream_maxlen: 10_000,
+                network: "testnet".to_string(),
             },
         );
         let published = relay.publish_pending().await.unwrap();
@@ -3784,9 +4120,9 @@ mod tests {
 
         sqlx::query(
             r#"
-            INSERT INTO soroban_events (id, contract_id, ledger_sequence, ledger_timestamp, transaction_hash, event_index, event_type, topics, data)
-            VALUES ('00000000-0000-0000-0000-000000000101', 'CDEMO', 101, '2024-01-01T00:00:05Z', 'tx101', 0, 'contract', '[]', '{}'),
-                   ('00000000-0000-0000-0000-000000000102', 'CDEMO', 102, '2024-01-01T00:00:10Z', 'tx102', 0, 'contract', '[]', '{}')
+            INSERT INTO soroban_events (id, contract_id, ledger_sequence, ledger_timestamp, transaction_hash, event_index, event_type, topics, data, network)
+            VALUES ('00000000-0000-0000-0000-000000000101', 'CDEMO', 101, '2024-01-01T00:00:05Z', 'tx101', 0, 'contract', '[]', '{}', 'testnet'),
+                   ('00000000-0000-0000-0000-000000000102', 'CDEMO', 102, '2024-01-01T00:00:10Z', 'tx102', 0, 'contract', '[]', '{}', 'testnet')
             "#,
         )
         .execute(&pool)

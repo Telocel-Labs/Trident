@@ -59,7 +59,8 @@ Open `.env` and set every value below. Do not leave defaults in production.
 | `MAX_BATCH_BODY_BYTES` | Maximum request body size specifically for `POST /v1/events/batch`, in bytes (default: `2097152`, 2 MiB) |
 | `PER_IP_RATE_LIMIT_RPS` | Per-IP sliding-window request limit, applied before auth on public paths (default: `20`) |
 | `PER_IP_RATE_LIMIT_WINDOW_MS` | Window for the per-IP limit above, in milliseconds (default: `1000`) |
-| `TRUSTED_PROXY_ENABLED` | Set `true` **only** when the API is known to sit entirely behind the provided nginx config (or an equivalent proxy) that is the sole path reachable by clients — resolves the per-IP rate limiter's client IP from the last hop of `X-Forwarded-For` instead of the raw TCP peer address. Leaving this unset/`false` is always safe; enabling it when untrusted clients can reach the API directly lets them spoof their rate-limit bucket via a forged header. See `services/api/middleware/abuse.go` (`trustedClientIP`) and `docs/threat-model.md`. |
+| `TRUSTED_PROXY_ENABLED` | Set `true` **only** when the API is known to sit entirely behind Fly's edge or the provided nginx config (or an equivalent proxy) that is the sole path reachable by clients — resolves the per-IP rate limiter's client IP from Fly's `Fly-Client-IP` header (unforgeable) or, failing back, by walking `X-Forwarded-For` from the right while skipping hops inside `TRUSTED_PROXY_CIDRS`. Leaving this unset/`false` is always safe; enabling it with no `TRUSTED_PROXY_CIDRS` configured on a deployment with more than one proxy hop in front of it still lets a client spoof its rate-limit bucket. See `services/api/middleware/abuse.go` (`trustedClientIP`) and `docs/threat-model.md`. |
+| `TRUSTED_PROXY_CIDRS` | Comma-separated CIDRs of the proxies allowed to be walked past in `X-Forwarded-For` (only the exact ranges of proxies you run, such as an ingress controller in front of nginx; Helm leaves it empty by default because trusting all RFC1918 space also skips a load balancer's SNAT hop, which lets a client-written XFF pick the bucket). The immediate TCP peer must itself be inside one of these CIDRs or XFF is ignored and the raw peer address is used instead. Not needed on Fly: `Fly-Client-IP` is used instead, and only when `FLY_APP_NAME` is set. |
 | `MAX_IN_FLIGHT_REQUESTS` | Global concurrency cap — requests beyond this many in-flight get `503` to shed load (default: `500`) |
 
 #### Testnet vs. mainnet configuration
@@ -464,7 +465,7 @@ new one, so an in-flight retry doesn't fail to decrypt mid-rotation.
 | Endpoint | Description |
 |---|---|
 | `GET /v1/health` | Public liveness check. No dependency calls — just confirms the process is up (issue #243). |
-| `GET /v1/ready` | Public readiness check. Verifies Postgres, Redis, and the gRPC backend (issue #243); 503 if any is unreachable. |
+| `GET /v1/ready` | Public readiness check. Verifies Postgres, Redis, and the gRPC backend (issue #243). 503 only if Postgres or the gRPC backend is unavailable; a Redis failure is reported as `degraded` with a 200 (issue #758). |
 | `GET /internal/status` | Internal metrics endpoint (planned for a future release). |
 
 `/v1/health` response shape (always 200 while the process is alive):
@@ -480,9 +481,13 @@ new one, so an in-flight retry doesn't fail to decrypt mid-rotation.
 ```
 
 ```json
-{"status":"degraded","indexer_lag":null,"checks":{"postgres":"error: dial tcp: connection refused","redis":"ok","grpc_api":"ok"}}
+{"status":"degraded","indexer_lag":null,"checks":{"postgres":"unavailable","redis":"ok","grpc_api":"ok"}}
 ```
-`indexer_lag` is null whenever Postgres is unreachable or the chain-tip cache hasn't been populated yet. Any non-"ok" entry in `checks` returns HTTP 503.
+
+```json
+{"status":"degraded","indexer_lag":3,"checks":{"postgres":"ok","redis":"degraded","grpc_api":"ok"}}
+```
+`indexer_lag` is null whenever Postgres is unreachable or the chain-tip cache hasn't been populated yet. `postgres` and `grpc_api` are required: `unavailable` returns HTTP 503. `redis` is optional: `degraded` still returns HTTP 200. The public body never includes hostnames or driver errors; those are logged by the API (`readiness check failed`).
 
 ### PostgreSQL Disk Usage
 
@@ -869,7 +874,7 @@ lasting change.
 - **Go API metrics**: `GET /metrics` and `GET /metrics/legacy` on the internal `METRICS_PORT` (default 9091) — reachable on the 6PN only; the public `trident-api` endpoint does not serve `/metrics`
 - **Go API health check**: `GET /v1/ready` (used by Fly's HTTP service check
   in `fly/api.toml` to gate traffic routing). `/v1/ready` verifies
-  Postgres/Redis/gRPC reachability, unlike `/v1/health`, which is a cheap
+  Postgres/gRPC reachability (and reports Redis as degraded), unlike `/v1/health`, which is a cheap
   liveness check that says only that the process is up (issue #243).
 - **gRPC API**: no HTTP health endpoint exists in `crates/api` today; Fly's
   check in `fly/grpc-api.toml` is a plain TCP check against port 50051. This
@@ -913,6 +918,49 @@ Fly automatically redeploys the app when secrets change.
 fly releases -a trident-api          # list releases
 fly deploy --image-label <version> -a trident-api  # roll back to a specific release
 ```
+
+### Verifying release image signatures and provenance
+
+Every image `.github/workflows/release.yml` pushes to GHCR
+(`trident-indexer`, `trident-grpc-api`, `trident-go-api`, `trident-migrate`)
+is keyless-signed with [cosign](https://docs.sigstore.dev/) using the
+release workflow's own GitHub OIDC identity, and carries a
+[SLSA build provenance attestation](https://slsa.dev/) plus an SPDX SBOM
+attestation (issue #780). Nothing is signed with a private key stored in
+this repository or in secrets — verification ties the image back to
+*this* workflow run, not to an operator-held key.
+
+Before deploying an image to mainnet, verify both the signature and the
+provenance came from this repository's release workflow on the expected
+ref:
+
+```bash
+IMAGE=ghcr.io/telocel-labs/trident-go-api@sha256:<digest>
+
+# Signature: was this image signed by the release workflow?
+cosign verify "$IMAGE" \
+  --certificate-identity-regexp 'https://github.com/Telocel-Labs/Trident/\.github/workflows/release\.yml@.*' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+# Build provenance: was it actually built by that workflow run (not just
+# signed after the fact by someone else with repo write access)?
+gh attestation verify "$IMAGE" --repo Telocel-Labs/Trident
+
+# SBOM: inspect what's inside the image.
+cosign download attestation "$IMAGE" --predicate-type spdxjson | \
+  jq -r '.payload' | base64 -d | jq '.predicate'
+```
+
+A locally built image (or one pushed by any workflow other than
+`release.yml`) has no matching attestation and both `cosign verify` and
+`gh attestation verify` fail closed.
+
+An admission-policy example (e.g. for an OPA/Gatekeeper or Kyverno policy
+enforcing `cosign verify` on image pull in a Kubernetes cluster) is out of
+scope for this repo's own Helm chart, which is deployed by its operator
+rather than by Trident itself — point the policy's
+`certificate-identity-regexp`/`certificate-oidc-issuer` at the same values
+used above.
 
 ---
 

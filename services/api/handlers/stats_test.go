@@ -23,6 +23,7 @@ type mockStatsDB struct {
 	eventsLast  *int64
 	pollMs      *int64
 	lastPollAt  *time.Time
+	lastLedgerT *time.Time
 	scanErr     error
 }
 
@@ -44,14 +45,15 @@ func (r *mockStatsRow) Scan(dest ...any) error {
 	if r.m.scanErr != nil {
 		return r.m.scanErr
 	}
-	if len(dest) != 5 {
-		return fmt.Errorf("expected 5 dest, got %d", len(dest))
+	if len(dest) != 6 {
+		return fmt.Errorf("expected 6 dest, got %d", len(dest))
 	}
 	*dest[0].(**int64) = r.m.lastLedger
 	*dest[1].(**int64) = r.m.eventsTotal
 	*dest[2].(**int64) = r.m.eventsLast
 	*dest[3].(**int64) = r.m.pollMs
 	*dest[4].(**time.Time) = r.m.lastPollAt
+	*dest[5].(**time.Time) = r.m.lastLedgerT
 	return nil
 }
 
@@ -110,6 +112,16 @@ func TestIndexerStats_NullLastPollAt_IsStalled(t *testing.T) {
 	_ = json.NewDecoder(rec.Body).Decode(&resp)
 	if resp.Status != "stalled" {
 		t.Errorf("want stalled, got %q", resp.Status)
+	}
+}
+
+func TestIndexerStats_MissingRow_Returns503(t *testing.T) {
+	resetChainTipCache()
+	rec := httptest.NewRecorder()
+	IndexerStats(&mockStatsDB{scanErr: pgx.ErrNoRows}).ServeHTTP(rec, statsReq())
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("missing row: want 503, got %d", rec.Code)
 	}
 }
 
@@ -315,14 +327,14 @@ func TestIndexerStats_PoolExhausted_DegradesGracefully(t *testing.T) {
 	held.Release()
 	_, err = pool.Exec(ctx,
 		`INSERT INTO system_state (key, value, last_poll_at)
-		 VALUES ('latest_ledger_cursor', '1', NOW())
+		 VALUES ('latest_ledger_cursor:testnet', '1', NOW())
 		 ON CONFLICT (key) DO UPDATE SET last_poll_at = NOW()`,
 	)
 	if err != nil {
 		t.Fatalf("seed system_state: %v", err)
 	}
 	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), "DELETE FROM system_state WHERE key = 'latest_ledger_cursor'")
+		_, _ = pool.Exec(context.Background(), "DELETE FROM system_state WHERE key = 'latest_ledger_cursor:testnet'")
 	})
 
 	rec2 := httptest.NewRecorder()

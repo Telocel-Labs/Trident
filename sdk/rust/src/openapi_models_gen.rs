@@ -608,14 +608,37 @@ pub enum LivenessResponseStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadyChecks {
-    /// "ok" or "error: <message>"
-    pub grpc_api: String,
+    /// Required dependency. "unavailable" fails readiness.
+    pub grpc_api: GrpcApi,
 
-    /// "ok" or "error: <message>"
-    pub postgres: String,
+    /// Required dependency. "unavailable" fails readiness.
+    pub postgres: GrpcApi,
 
-    /// "ok" or "error: <message>"
-    pub redis: String,
+    /// Optional dependency (middlewares fail open). "degraded" does not fail readiness.
+    pub redis: Redis,
+}
+
+/// Required dependency. "unavailable" fails readiness.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrpcApi {
+    #[serde(rename = "ok")]
+    GrpcApiOk,
+
+    Unavailable,
+}
+
+/// Optional dependency (middlewares fail open). "degraded" does not fail readiness.
+///
+/// "degraded" when any dependency check in `checks` failed. The HTTP status is 503 only when
+/// a required dependency failed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Redis {
+    Degraded,
+
+    #[serde(rename = "ok")]
+    RedisOk,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -626,18 +649,9 @@ pub struct ReadyResponse {
     /// chain-tip cache hasn't been populated yet.
     pub indexer_lag: i64,
 
-    /// "degraded" when any dependency check in `checks` failed.
-    pub status: ReadyResponseStatus,
-}
-
-/// "degraded" when any dependency check in `checks` failed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReadyResponseStatus {
-    Degraded,
-
-    #[serde(rename = "ok")]
-    StatusOk,
+    /// "degraded" when any dependency check in `checks` failed. The HTTP status is 503 only when
+    /// a required dependency failed.
+    pub status: Redis,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
