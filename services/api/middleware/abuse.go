@@ -73,9 +73,9 @@ type PerIPRateLimitConfig struct {
 // before reaching this process. r.RemoteAddr is always the immediate TCP
 // peer, which may itself be a proxy. When cfg.TrustProxyHeaders is true:
 //
-//   - Fly-Client-IP, when present, is used directly — Fly's edge proxy sets
-//     this to the real client IP and it cannot be set by the client itself
-//     (Fly strips/overwrites it at the edge), so no CIDR check is needed.
+//   - Fly-Client-IP is used directly, but only when this process runs on
+//     Fly (FLY_APP_NAME is set). Fly's edge overwrites it with the real
+//     client IP; anywhere else it is just a client-supplied header.
 //   - Otherwise X-Forwarded-For is walked from the RIGHT (the hop nearest
 //     this process, e.g. nginx's `proxy_add_x_forwarded_for`, which
 //     *appends*) toward the left, skipping each hop that is itself inside
@@ -91,6 +91,10 @@ type PerIPRateLimitConfig struct {
 // Go runtime itself sets from the TCP peer and cannot be spoofed by a
 // header — is used, which is safe in any deployment but attributes all
 // traffic arriving through a proxy to the proxy's own IP.
+// onFly reports whether this process runs on Fly, the only platform whose
+// edge overwrites Fly-Client-IP. Fly sets FLY_APP_NAME on every machine.
+var onFly = os.Getenv("FLY_APP_NAME") != ""
+
 func trustedClientIP(r *http.Request, trustProxyHeaders bool, trustedCIDRs []*net.IPNet) string {
 	remoteHost, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -101,8 +105,10 @@ func trustedClientIP(r *http.Request, trustProxyHeaders bool, trustedCIDRs []*ne
 		return remoteHost
 	}
 
-	if flyIP := strings.TrimSpace(r.Header.Get("Fly-Client-IP")); flyIP != "" {
-		return flyIP
+	if onFly {
+		if flyIP := strings.TrimSpace(r.Header.Get("Fly-Client-IP")); flyIP != "" {
+			return flyIP
+		}
 	}
 
 	xff := r.Header.Get("X-Forwarded-For")

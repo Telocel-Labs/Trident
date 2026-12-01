@@ -256,15 +256,10 @@ goApi:
     PORT: "3000"
     GRPC_ADDR: "trident-grpc-api:5000"
     METRICS_PORT: "9091"
-    # The Go API is only reachable through the in-cluster nginx deployment
-    # (helm/trident/templates/nginx-deployment.yaml / ingress.yaml, which
-    # routes exclusively to the nginx Service, never straight to go-api).
-    # nginx's own pod IP — the X-Forwarded-For hop this process actually
-    # sees, appended by docker/nginx/nginx.conf's
-    # `proxy_add_x_forwarded_for` — always falls inside the cluster's
-    # private pod/service CIDR, which is RFC1918 space regardless of
-    # CNI/cloud (issue #779). Override trustedProxyCIDRs below if a cluster
-    # uses a non-RFC1918 pod network.
+    # The Go API is only reachable through the in-cluster nginx deployment,
+    # which appends its peer address to X-Forwarded-For. With no
+    # trustedProxyCIDRs the API uses that last hop only, which a client
+    # cannot forge (issue #779).
     TRUSTED_PROXY_ENABLED: "true"
     EVENT_RETENTION_DAYS: "0"
   # Internal Prometheus metrics server (METRICS_PORT, issue #58), separate
@@ -273,10 +268,11 @@ goApi:
   # scrape it without also exposing it on the public-facing port (issue
   # #768). Must match goApi.env.METRICS_PORT above.
   metricsPort: 9091
-  trustedProxyCIDRs:
-    - "10.0.0.0/8"
-    - "172.16.0.0/12"
-    - "192.168.0.0/16"
+  # CIDRs of the proxies in front of nginx (e.g. an ingress controller) whose
+  # X-Forwarded-For hops may be skipped. Leave empty unless every address in
+  # these ranges is a proxy you run: trusting all RFC1918 space also skips a
+  # load balancer's SNAT hop, which hands the bucket to a client-written XFF.
+  trustedProxyCIDRs: []
   hpa:
     minReplicas: 2
     maxReplicas: 10

@@ -174,7 +174,15 @@ func TestTrustedClientIP_TrustsLastHopOnly_NoCIDRsConfigured(t *testing.T) {
 	}
 }
 
+func setOnFly(t *testing.T, v bool) {
+	t.Helper()
+	prev := onFly
+	onFly = v
+	t.Cleanup(func() { onFly = prev })
+}
+
 func TestTrustedClientIP_FlyClientIPTakesPriority(t *testing.T) {
+	setOnFly(t, true)
 	req := httptest.NewRequest(http.MethodGet, "/v1/events", nil)
 	req.RemoteAddr = "9.9.9.9:5555"
 	req.Header.Set("Fly-Client-IP", "3.3.3.3")
@@ -185,7 +193,20 @@ func TestTrustedClientIP_FlyClientIPTakesPriority(t *testing.T) {
 	}
 }
 
+func TestTrustedClientIP_FlyClientIPIgnoredOffFly(t *testing.T) {
+	setOnFly(t, false)
+	req := httptest.NewRequest(http.MethodGet, "/v1/events", nil)
+	req.RemoteAddr = "9.9.9.9:5555"
+	req.Header.Set("Fly-Client-IP", "3.3.3.3")
+	req.Header.Set("X-Forwarded-For", "1.1.1.1, 2.2.2.2")
+
+	if ip := trustedClientIP(req, true, nil); ip != "2.2.2.2" {
+		t.Fatalf("a client-sent Fly-Client-IP must not pick the bucket off Fly, got %q", ip)
+	}
+}
+
 func TestTrustedClientIP_FlyClientIPIgnoredWhenNotTrusting(t *testing.T) {
+	setOnFly(t, true)
 	req := httptest.NewRequest(http.MethodGet, "/v1/events", nil)
 	req.RemoteAddr = "9.9.9.9:5555"
 	req.Header.Set("Fly-Client-IP", "3.3.3.3")
