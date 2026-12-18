@@ -131,7 +131,8 @@ jobs:
           npm run perf-test -- \
             --api-url "$API_URL" \
             --api-key "$API_KEY" \
-            --contract-id "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+            --contract-id "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4" \
+            --baseline-write
 
   # ---------------------------------------------------------------------------
   # Launch gate (issue #503) — keeps the go/no-go check mechanical.
@@ -377,6 +378,7 @@ jobs:
             echo "NIGHTLY_ALERT_WEBHOOK_URL is not configured; skipping webhook notification"
             exit 0
           fi
+          # Triggered by schedule, so we notify via webhook alert only, avoiding GitHub API issues.
           text="Trident nightly checks failed (${failed}): ${RUN_URL}"
           curl --silent --fail --max-time 10 -X POST \
             -H "Content-Type: application/json" \
