@@ -1,0 +1,24 @@
+name: End-to-end streaming tests
+
+# Proves an indexed event reaches WebSocket, SSE, gRPC stream
+# and webhook subscribers.
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+
+concurrency:
+  group: ci-e2e-streaming-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e-streaming:
+    name: E2E Streaming
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+
+      - name: Run E2E Streaming Tests
+        run: ./scripts/test-e2e-streaming.sh

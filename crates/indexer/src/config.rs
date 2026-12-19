@@ -220,29 +220,14 @@ impl Config {
         let explicit_network = std::env::var("NETWORK")
             .ok()
             .filter(|v| !v.trim().is_empty());
-        let explicit_network = std::env::var("NETWORK")
-            .ok()
-            .filter(|v| !v.trim().is_empty());
-        let network = explicit_network.clone().unwrap_or_else(|| "testnet".into());
         validate_network_against_rpc(explicit_network.as_deref(), &stellar_rpc_urls)?;
-        // Normalise exactly once, here (issue #736). Every later consumer —
-        // the cursor key, the network column on every write, the passphrase
-        // default and the RPC timeout defaults — reads this one value, so an
-        // alias like `pubnet` cannot produce a `latest_ledger_cursor:pubnet`
-        // lookup (migration 0033 seeds only the normalised key) or a row that
-        // violates the 0031 CHECK constraint. `normalize_network` is also what
-        // the replay subcommand uses, so daemon and replay accept exactly the
-        // same set; both are a subset of the constraint's values.
-        let network =
-            match normalize_network(explicit_network.as_deref().unwrap_or("testnet").trim()) {
+        let network = match normalize_network(explicit_network.as_deref().unwrap_or("testnet").trim()) {
                 Ok(normalised) => normalised,
                 Err(e) => {
                     errors.push(e);
-                    // Placeholder: `errors` is non-empty, so from_env bails below.
                     String::new()
                 }
             };
-
         // Network passphrase for SAC contract id derivation (issue #262).
         let network_passphrase = match std::env::var("NETWORK_PASSPHRASE") {
             Ok(v) if !v.is_empty() => v,

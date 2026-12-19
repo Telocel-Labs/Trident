@@ -201,13 +201,16 @@ function filterUrl(overrides: Record<string, string>): string {
     </button>
   </div>
 
-  <!-- Live stream status -->
-  {isValidContractId(address) && !filtered && (
+  <!-- Live stream status and accessibility status -->
     <div class="mb-5 flex items-center justify-between gap-3 flex-wrap">
-      <span id="stream-status" data-status="connecting" class="inline-flex items-center gap-2" aria-live="polite"></span>
-      <span id="stream-notice" aria-live="polite"></span>
+    {isValidContractId(address) && !filtered && (
+      <div class="inline-flex items-center gap-2" aria-live="polite">
+        <span id="stream-status" data-status="connecting"></span>
+        <span id="stream-notice"></span>
     </div>
   )}
+    <span id="copy-status" role="status" aria-live="polite" class="text-xs text-indigo-400"></span>
+  </div>
 
   <!-- Error state -->
   {errorState && !events.length && (
@@ -370,17 +373,15 @@ function filterUrl(overrides: Record<string, string>): string {
 </script>
 
 <script>
+  import { copyToClipboard } from '../../../lib/clipboard';
+
   // Copy address button
   const copyBtn = document.getElementById('copy-address') as HTMLButtonElement | null;
-  if (copyBtn) {
+  const statusEl = document.getElementById('copy-status') as HTMLElement | null;
+  if (copyBtn && statusEl) {
     copyBtn.addEventListener('click', async () => {
       const addr = copyBtn.dataset.address ?? '';
-      try {
-        await navigator.clipboard.writeText(addr);
-        const orig = copyBtn.textContent;
-        copyBtn.textContent = 'Copied!';
-        setTimeout(() => { copyBtn.textContent = orig; }, 1500);
-      } catch { /* clipboard unavailable */ }
+      await copyToClipboard(addr, statusEl, 'Address copied!');
     });
   }
 

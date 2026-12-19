@@ -172,6 +172,7 @@ const ogDescription = event
       </div>
 
       <!-- Details card -->
+      <span id="copy-status" role="status" aria-live="polite" class="text-xs text-indigo-400 block mb-2"></span>
       <div class="rounded-lg border border-gray-800 divide-y divide-gray-800">
         {[
           { label: 'Event ID', value: event.id, mono: true },
@@ -229,15 +230,13 @@ const ogDescription = event
 </Base>
 
 <script>
+  import { copyToClipboard } from '../../../../lib/clipboard';
+
   const shareBtn = document.getElementById('share-btn') as HTMLButtonElement | null;
-  if (shareBtn) {
+  const statusEl = document.getElementById('copy-status') as HTMLElement | null;
+  if (shareBtn && statusEl) {
     shareBtn.addEventListener('click', async () => {
-      try {
-        await navigator.clipboard.writeText(window.location.href);
-        const orig = shareBtn.textContent;
-        shareBtn.textContent = 'Link copied!';
-        setTimeout(() => { shareBtn.textContent = orig; }, 1500);
-      } catch { /* clipboard unavailable */ }
+      await copyToClipboard(window.location.href, statusEl, 'Link copied!');
     });
   }
 </script>

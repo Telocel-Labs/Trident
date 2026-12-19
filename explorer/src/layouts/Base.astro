@@ -17,6 +17,28 @@ const {
   canonical,
 } = Astro.props;
 
+const rawQueryNetwork = Astro.url.searchParams.get('network');
+const cookieNetwork = Astro.cookies.get('trident_network')?.value;
+const network = rawQueryNetwork === 'mainnet' || rawQueryNetwork === 'testnet'
+  ? rawQueryNetwork
+  : cookieNetwork === 'mainnet' ? 'mainnet' : 'testnet';
+
+if (rawQueryNetwork && rawQueryNetwork !== cookieNetwork) {
+  Astro.cookies.set('trident_network', network, { path: '/', maxAge: 60 * 60 * 24 * 365 });
+}
+
+const withNetwork = (path: string) => {
+  const p = new URLSearchParams(Astro.url.searchParams);
+  p.set('network', network);
+  return `${path}?${p.toString()}`;
+};
+
+const getNetworkUrl = (targetNetwork: string) => {
+  const p = new URLSearchParams(Astro.url.searchParams);
+  p.set('network', targetNetwork);
+  return `${Astro.url.pathname}?${p.toString()}`;
+};
+
 const fullTitle = title ? `${title} | Trident Explorer` : 'Trident Explorer';
 ---
 
@@ -38,9 +60,25 @@ const fullTitle = title ? `${title} | Trident Explorer` : 'Trident Explorer';
       <a href="/" class="font-bold text-white tracking-tight text-lg">
         <span aria-hidden="true">&#x1F531;</span> Trident
       </a>
+      <div class="flex items-center gap-4">
+        <div class="flex items-center gap-1.5 bg-gray-900 border border-gray-800 rounded-lg p-1 text-xs">
+          <a
+            href={getNetworkUrl('testnet')}
+            class={`px-2.5 py-1 rounded-md transition-colors ${network === 'testnet' ? 'bg-gray-800 text-white font-medium' : 'text-gray-400 hover:text-white'}`}
+          >
+            Testnet
+          </a>
+          <a
+            href={getNetworkUrl('mainnet')}
+            class={`px-2.5 py-1 rounded-md transition-colors ${network === 'mainnet' ? 'bg-gray-800 text-white font-medium' : 'text-gray-400 hover:text-white'}`}
+          >
+            Mainnet
+          </a>
+        </div>
+      </div>
       <nav class="flex gap-5 text-sm text-gray-400">
-        <a href="/explorer" class="hover:text-white transition-colors">Explorer</a>
-        <a href="/status" class="hover:text-white transition-colors">Status</a>
+        <a href={withNetwork('/explorer')} class="hover:text-white transition-colors">Explorer</a>
+        <a href={withNetwork('/status')} class="hover:text-white transition-colors">Status</a>
         <a
           href="https://docs.trident.dev"
           class="hover:text-white transition-colors"

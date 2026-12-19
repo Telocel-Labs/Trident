@@ -878,6 +878,7 @@ jobs:
       - explorer
       - explorer-a11y
       - contracts
+      - e2e-streaming
       - openapi
       - prometheus-alerts
       - helm
