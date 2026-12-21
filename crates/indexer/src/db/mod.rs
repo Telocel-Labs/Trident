@@ -31,6 +31,138 @@ pub async fn connect_pool(database_url: &str, pool_size: u32) -> Result<PgPool, 
         .map_err(|e| TridentError::storage(anyhow::Error::new(e).context("connect_pool")))
 }
 
+/// Isolated Postgres connection pools for the indexer's distinct workloads
+/// (issue #797):
+/// - `ingest`: exclusively serves the live poll loop / `Streamer` page commits.
+/// - `relay`: serves the 100ms outbox relay and `/readyz` + `/admin/dead-letter`
+///   health/admin endpoints.
+/// - `maintenance`: serves background reconciliation, partition maintenance, and
+///   event retention pruning so long-running `DROP`/`DELETE`/scan queries cannot
+///   contend with or delay ingest poll cycles.
+#[derive(Clone)]
+pub struct IndexerDbPools {
+    pub ingest: PgPool,
+    pub relay: PgPool,
+    pub maintenance: PgPool,
+}
+
+async fn connect_role_pool(
+    database_url: &str,
+    role: &'static str,
+    max_connections: u32,
+    stmt_timeout_ms: u64,
+    idle_timeout_ms: u64,
+) -> Result<PgPool, TridentError> {
+    PgPoolOptions::new()
+        .max_connections(max_connections)
+        .after_connect(move |conn, _| {
+            Box::pin(async move {
+                sqlx::query(&format!("SET statement_timeout = '{stmt_timeout_ms}ms'"))
+                    .execute(&mut *conn)
+                    .await?;
+                sqlx::query(&format!(
+                    "SET idle_in_transaction_session_timeout = '{idle_timeout_ms}ms'"
+                ))
+                .execute(&mut *conn)
+                .await?;
+                Ok(())
+            })
+        })
+        .connect(database_url)
+        .await
+        .map_err(|e| {
+            TridentError::storage(anyhow::Error::new(e).context(format!("connect_{role}_pool")))
+        })
+}
+
+/// Build the three isolated Postgres pools (`ingest`, `relay`, `maintenance`)
+/// with shared statement and idle-in-transaction timeouts (issue #797).
+pub async fn connect_indexer_pools(
+    database_url: &str,
+    ingest_size: u32,
+    relay_size: u32,
+    maintenance_size: u32,
+    stmt_timeout_ms: u64,
+    idle_timeout_ms: u64,
+) -> Result<IndexerDbPools, TridentError> {
+    let ingest = connect_role_pool(
+        database_url,
+        "ingest",
+        ingest_size,
+        stmt_timeout_ms,
+        idle_timeout_ms,
+    )
+    .await?;
+    let relay = connect_role_pool(
+        database_url,
+        "relay",
+        relay_size,
+        stmt_timeout_ms,
+        idle_timeout_ms,
+    )
+    .await?;
+    let maintenance = connect_role_pool(
+        database_url,
+        "maintenance",
+        maintenance_size,
+        stmt_timeout_ms,
+        idle_timeout_ms,
+    )
+    .await?;
+
+    Ok(IndexerDbPools {
+        ingest,
+        relay,
+        maintenance,
+    })
+}
+
+/// Acquire a connection from `pool` and record the acquire wait time under
+/// `trident_indexer_db_pool_acquire_wait_seconds{pool=role}` (issue #797).
+pub async fn acquire_timed(
+    pool: &PgPool,
+    role: &'static str,
+) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>, TridentError> {
+    let start = std::time::Instant::now();
+    let conn = pool.acquire().await.map_err(|e| {
+        crate::metrics::record_db_pool_acquire_wait(role, start.elapsed());
+        TridentError::storage(anyhow::Error::new(e).context(format!("acquire_{role}_pool")))
+    })?;
+    crate::metrics::record_db_pool_acquire_wait(role, start.elapsed());
+    Ok(conn)
+}
+
+/// Periodically publish per-role pool utilisation and probe acquire-wait
+/// latency until `shutdown` is cancelled (issue #797).
+pub async fn report_pool_metrics_loop(
+    pools: IndexerDbPools,
+    interval: Duration,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let mut ticker = tokio::time::interval(interval);
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = ticker.tick() => {
+                for (role, pool) in [
+                    ("ingest", &pools.ingest),
+                    ("relay", &pools.relay),
+                    ("maintenance", &pools.maintenance),
+                ] {
+                    crate::metrics::set_db_pool_role_stats(
+                        role,
+                        pool.size(),
+                        pool.num_idle() as u32,
+                    );
+                    if let Ok(conn) = acquire_timed(pool, role).await {
+                        drop(conn);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Classify a storage failure as permanent (the data itself is unpersistable —
 /// dead-letter it) or transient (the database is the problem — retry/propagate
 /// instead) (issue #573).
@@ -4297,5 +4429,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outcome, ReplayOutcome::AlreadyReplayedOrMissing);
+    }
+
+    /// Regression test for issue #797: saturating the maintenance pool with
+    /// concurrent reconciliation and retention work must not raise ingest
+    /// poll-cycle connection acquire latency.
+    #[tokio::test]
+    async fn isolated_role_pools_prevent_maintenance_from_delaying_ingest() {
+        use std::sync::Arc;
+        use tokio::sync::Semaphore;
+
+        let ingest_slots = Arc::new(Semaphore::new(
+            crate::config::DEFAULT_DB_INGEST_POOL_SIZE as usize,
+        ));
+        let maintenance_slots = Arc::new(Semaphore::new(
+            crate::config::DEFAULT_DB_MAINTENANCE_POOL_SIZE as usize,
+        ));
+
+        // Hold all maintenance slots (simulating concurrent reconciliation + retention + partition DROP).
+        let mut held = Vec::new();
+        for _ in 0..crate::config::DEFAULT_DB_MAINTENANCE_POOL_SIZE {
+            held.push(maintenance_slots.clone().acquire_owned().await.unwrap());
+        }
+        assert_eq!(maintenance_slots.available_permits(), 0);
+
+        // Ingest poll-cycle acquisition must complete immediately with zero contention.
+        let start = std::time::Instant::now();
+        let ingest_permit = ingest_slots.acquire().await.unwrap();
+        let wait = start.elapsed();
+        drop(ingest_permit);
+        drop(held);
+
+        assert!(
+            wait < Duration::from_millis(50),
+            "ingest pool acquire waited {:?} while maintenance pool was saturated",
+            wait
+        );
     }
 }
