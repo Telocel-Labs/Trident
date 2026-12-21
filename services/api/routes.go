@@ -58,12 +58,21 @@ type RegisteredRoute struct {
 // route↔spec drift structurally impossible to reintroduce.
 type routeBinding struct {
 	route   RegisteredRoute
+	admin   bool
 	handler func(d routeDeps) http.Handler
 }
 
 func documented(method, path string, h func(d routeDeps) http.Handler) routeBinding {
 	return routeBinding{
 		route:   RegisteredRoute{Method: method, Path: path, Documented: true},
+		handler: h,
+	}
+}
+
+func documentedAdmin(method, path string, h func(d routeDeps) http.Handler) routeBinding {
+	return routeBinding{
+		route:   RegisteredRoute{Method: method, Path: path, Documented: true},
+		admin:   true,
 		handler: h,
 	}
 }
@@ -113,35 +122,35 @@ func routeBindings() []routeBinding {
 		documented("GET", "/v1/events/stream", func(d routeDeps) http.Handler {
 			return handlers.Stream(d.redisClient)
 		}),
-		documented("GET", "/v1/admin/db", func(d routeDeps) http.Handler {
+		documentedAdmin("GET", "/v1/admin/db", func(d routeDeps) http.Handler {
 			return handlers.AdminDB(d.adminCfg)
 		}),
-		documented("GET", "/v1/admin/keys/{id}/usage", func(d routeDeps) http.Handler {
+		documentedAdmin("GET", "/v1/admin/keys/{id}/usage", func(d routeDeps) http.Handler {
 			return handlers.AdminKeyUsage(d.adminCfg)
 		}),
-		documented("GET", "/v1/admin/keys/{id}/usage-rollup", func(d routeDeps) http.Handler {
+		documentedAdmin("GET", "/v1/admin/keys/{id}/usage-rollup", func(d routeDeps) http.Handler {
 			return handlers.AdminKeyUsageRollup(d.adminCfg)
 		}),
 		documented("GET", "/v1/usage", func(d routeDeps) http.Handler {
 			return handlers.KeyUsage(handlers.UsageConfig{DB: d.pool})
 		}),
-		// Admin contract registration CRUD (issue #230)
-		documented("POST", "/v1/admin/contracts", func(d routeDeps) http.Handler {
+		// Admin contract registration CRUD (issue #230) — internal admin listener only (#792)
+		documentedAdmin("POST", "/v1/admin/contracts", func(d routeDeps) http.Handler {
 			return handlers.CreateContract(d.contractCfg)
 		}),
-		documented("GET", "/v1/admin/contracts", func(d routeDeps) http.Handler {
+		documentedAdmin("GET", "/v1/admin/contracts", func(d routeDeps) http.Handler {
 			return handlers.ListContracts(d.contractCfg)
 		}),
-		documented("DELETE", "/v1/admin/contracts/{id}", func(d routeDeps) http.Handler {
+		documentedAdmin("DELETE", "/v1/admin/contracts/{id}", func(d routeDeps) http.Handler {
 			return handlers.DeleteContract(d.contractCfg)
 		}),
-		// API key management (admin-only via X-Admin-Key header)
-		documented("POST", "/v1/api-keys", func(d routeDeps) http.Handler {
+		// API key management — internal admin listener only (#792)
+		documentedAdmin("POST", "/v1/api-keys", func(d routeDeps) http.Handler {
 			// Idempotency wraps only the create route (issue #225).
 			return middleware.Idempotency(d.redisClient, middleware.DefaultIdempotencyTTL)(
 				handlers.CreateAPIKey(d.apiKeyCfg))
 		}),
-		documented("GET", "/v1/api-keys", func(d routeDeps) http.Handler {
+		documentedAdmin("GET", "/v1/api-keys", func(d routeDeps) http.Handler {
 			return handlers.ListAPIKeys(d.apiKeyCfg)
 		}),
 		// Atomic rotation: mints a replacement key and evicts the old one's
@@ -150,14 +159,14 @@ func routeBindings() []routeBinding {
 		// rotate is an equally sensitive key-minting operation, and without
 		// this a client timeout or double-click mints a second replacement
 		// key instead of returning the original one.
-		documented("POST", "/v1/api-keys/{id}/rotate", func(d routeDeps) http.Handler {
+		documentedAdmin("POST", "/v1/api-keys/{id}/rotate", func(d routeDeps) http.Handler {
 			return middleware.Idempotency(d.redisClient, middleware.DefaultIdempotencyTTL)(
 				handlers.RotateAPIKey(d.apiKeyCfg))
 		}),
-		documented("PATCH", "/v1/api-keys/{id}", func(d routeDeps) http.Handler {
+		documentedAdmin("PATCH", "/v1/api-keys/{id}", func(d routeDeps) http.Handler {
 			return handlers.UpdateAPIKey(d.apiKeyCfg)
 		}),
-		documented("DELETE", "/v1/api-keys/{id}", func(d routeDeps) http.Handler {
+		documentedAdmin("DELETE", "/v1/api-keys/{id}", func(d routeDeps) http.Handler {
 			return handlers.DeleteAPIKey(d.apiKeyCfg)
 		}),
 		documented("GET", "/v1/stats/indexer", func(d routeDeps) http.Handler {
@@ -255,15 +264,37 @@ func routeBindings() []routeBinding {
 	}
 }
 
-// registerRoutes mounts every route on the mux. main() is its only caller.
-func registerRoutes(mux *http.ServeMux, d routeDeps) {
+func mountBindings(mux *http.ServeMux, d routeDeps, adminOnly bool) {
 	for _, b := range routeBindings() {
+		if b.admin != adminOnly {
+			continue
+		}
 		pattern := b.route.Path
 		if b.route.Method != "" {
 			pattern = b.route.Method + " " + b.route.Path
 		}
 		mux.Handle(pattern, b.handler(d))
 	}
+}
+
+// registerPublicRoutes mounts only non-admin routes on the public listener.
+// Admin routes (/v1/admin/* and /v1/api-keys*) are never mounted on the public
+// mux (issue #792).
+func registerPublicRoutes(mux *http.ServeMux, d routeDeps) {
+	mountBindings(mux, d, false)
+}
+
+// registerAdminRoutes mounts only admin routes (/v1/admin/* and /v1/api-keys*)
+// on the dedicated internal admin listener (issue #792).
+func registerAdminRoutes(mux *http.ServeMux, d routeDeps) {
+	mountBindings(mux, d, true)
+}
+
+// registerRoutes mounts every route on the mux (used by tests that exercise
+// the full route surface on a single mux).
+func registerRoutes(mux *http.ServeMux, d routeDeps) {
+	mountBindings(mux, d, false)
+	mountBindings(mux, d, true)
 }
 
 // routeInventory exposes the route table for the OpenAPI inventory contract

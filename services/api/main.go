@@ -377,7 +377,7 @@ func main() {
 	authDB.Redis = redisClient
 	authDB.UsageTrack = usageTrack
 
-	registerRoutes(mux, routeDeps{
+	deps := routeDeps{
 		rlCfg:            rlCfg,
 		authDB:           authDB,
 		pool:             pool,
@@ -391,7 +391,54 @@ func main() {
 		sorobanCaller:    sorobanCaller,
 		webhookDB:        webhookDB,
 		hub:              hub,
-	})
+	}
+	// Public listener serves only non-admin routes (issue #792).
+	// /v1/admin/* and /v1/api-keys* are served exclusively on the internal
+	// admin listener below.
+	registerPublicRoutes(mux, deps)
+
+	// Build dedicated internal admin listener (issue #792), bound to loopback
+	// by default (ADMIN_LISTEN_ADDR, default 127.0.0.1:8081) and protected by
+	// per-operator credentials / SSO allowlist + strict lockout + audit logging.
+	adminAuthCfg, err := middleware.LoadAdminAuthConfigFromEnv()
+	if err != nil {
+		slog.Error("invalid admin auth configuration", "err", err)
+		os.Exit(1)
+	}
+	adminAuthMW, err := middleware.AdminAuth(adminAuthCfg)
+	if err != nil {
+		slog.Error("invalid admin auth middleware configuration", "err", err)
+		os.Exit(1)
+	}
+	adminMux := http.NewServeMux()
+	registerAdminRoutes(adminMux, deps)
+	var adminHandler http.Handler = middleware.NewBodySizeLimitFromEnv()(adminMux)
+	adminHandler = adminAuthMW(adminHandler)
+	if auditWriter != nil {
+		adminHandler = middleware.AuditMiddleware(auditWriter)(adminHandler)
+	}
+	adminHandler = middleware.SecurityHeaders(true)(adminHandler)
+	adminHandler = middleware.Chain(adminHandler, middleware.RequestID, middleware.StructuredLogging(adminMux))
+	adminHandler = middleware.Recover(adminHandler)
+
+	adminListenAddr := os.Getenv("ADMIN_LISTEN_ADDR")
+	if adminListenAddr == "" {
+		adminListenAddr = "127.0.0.1:8081"
+	}
+	adminServer := &http.Server{
+		Addr:           adminListenAddr,
+		Handler:        adminHandler,
+		ReadTimeout:    10 * time.Second,
+		WriteTimeout:   30 * time.Second,
+		IdleTimeout:    120 * time.Second,
+		MaxHeaderBytes: maxHeaderBytes,
+	}
+	go func() {
+		slog.Info("internal admin server listening", "addr", adminListenAddr)
+		if err := adminServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			slog.Error("internal admin server error", "err", err)
+		}
+	}()
 
 	handler := middleware.NewBodySizeLimitFromEnv()(mux)
 	handler = middleware.TieredRateLimit(rlCfg)(handler)
@@ -478,6 +525,9 @@ func main() {
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		slog.Error("graceful shutdown failed", "err", err)
+	}
+	if err := adminServer.Shutdown(shutdownCtx); err != nil {
+		slog.Error("internal admin server graceful shutdown failed", "err", err)
 	}
 
 	// After the HTTP server stops accepting requests, close active SSE/WS

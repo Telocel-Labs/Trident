@@ -148,14 +148,16 @@ func writeBodyDecodeError(w http.ResponseWriter, r *http.Request, err error) {
 	httputil.WriteErrorCtx(r.Context(), w, http.StatusBadRequest, httputil.INVALID_ARGUMENT, msg)
 }
 
-// requireAdmin checks admin key and DB availability, writing an appropriate
-// error response and returning false when the handler should abort.
+// requireAdmin checks admin auth (per-operator middleware or legacy static key)
+// and DB availability, writing an appropriate error response and returning false
+// when the handler should abort.
 func requireAdmin(cfg APIKeyConfig, w http.ResponseWriter, r *http.Request) bool {
-	if cfg.AdminKey == "" {
+	configured, ok := isAdminAuthenticated(r, cfg.AdminKey)
+	if !configured {
 		httputil.WriteErrorCtx(r.Context(), w, http.StatusForbidden, httputil.UNAUTHORIZED, "admin API key is not configured")
 		return false
 	}
-	if !validAdminKey(cfg.AdminKey, r.Header.Get("X-Admin-Key")) {
+	if !ok {
 		httputil.WriteErrorCtx(r.Context(), w, http.StatusUnauthorized, httputil.UNAUTHORIZED, "invalid or missing admin key")
 		return false
 	}
@@ -203,6 +205,8 @@ func CreateAPIKey(cfg APIKeyConfig) http.HandlerFunc {
 		var createdBy *string
 		if req.CreatedBy != "" {
 			createdBy = &req.CreatedBy
+		} else if op := middleware.AdminOperatorFromContext(r.Context()); op != "" {
+			createdBy = &op
 		}
 
 		ctx, cancel := context.WithTimeout(r.Context(), apiKeyQueryTimeout)

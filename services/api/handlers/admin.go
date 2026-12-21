@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Depo-dev/trident/services/api/internal/httputil"
+	"github.com/Depo-dev/trident/services/api/middleware"
 	"github.com/Depo-dev/trident/services/api/validation"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -45,12 +46,13 @@ type AdminConfig struct {
 // valid admin key in the X-Admin-Key header.
 func AdminDB(cfg AdminConfig) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if cfg.AdminKey == "" || cfg.StatsFunc == nil {
+		configured, ok := isAdminAuthenticated(r, cfg.AdminKey)
+		if !configured || cfg.StatsFunc == nil {
 			httputil.WriteErrorCtx(r.Context(), w, http.StatusServiceUnavailable, httputil.UNAVAILABLE, "admin DB endpoint is not configured")
 			return
 		}
 
-		if !validAdminKey(cfg.AdminKey, r.Header.Get("X-Admin-Key")) {
+		if !ok {
 			httputil.WriteErrorCtx(r.Context(), w, http.StatusUnauthorized, httputil.UNAUTHORIZED, "invalid or missing admin key")
 			return
 		}
@@ -68,6 +70,19 @@ func AdminDB(cfg AdminConfig) http.HandlerFunc {
 
 		writeJSON(w, http.StatusOK, stats)
 	}
+}
+
+// isAdminAuthenticated reports whether the request was already authenticated
+// by the AdminAuth middleware (per-operator credential or trusted SSO proxy)
+// or presents the legacy static AdminKey.
+func isAdminAuthenticated(r *http.Request, legacyAdminKey string) (configured bool, ok bool) {
+	if middleware.AdminOperatorFromContext(r.Context()) != "" {
+		return true, true
+	}
+	if legacyAdminKey == "" {
+		return false, false
+	}
+	return true, validAdminKey(legacyAdminKey, r.Header.Get("X-Admin-Key"))
 }
 
 // validAdminKey reports whether provided matches expected, using a constant-time
@@ -101,12 +116,13 @@ type AdminEndpointUsage struct {
 // Query params: from (RFC3339, required), to (RFC3339, required).
 func AdminKeyUsage(cfg AdminConfig) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if cfg.AdminKey == "" || cfg.DB == nil {
+		configured, ok := isAdminAuthenticated(r, cfg.AdminKey)
+		if !configured || cfg.DB == nil {
 			httputil.WriteErrorCtx(r.Context(), w, http.StatusServiceUnavailable, httputil.UNAVAILABLE, "admin usage endpoint is not configured")
 			return
 		}
 
-		if !validAdminKey(cfg.AdminKey, r.Header.Get("X-Admin-Key")) {
+		if !ok {
 			httputil.WriteErrorCtx(r.Context(), w, http.StatusUnauthorized, httputil.UNAUTHORIZED, "invalid or missing admin key")
 			return
 		}

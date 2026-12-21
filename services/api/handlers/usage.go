@@ -242,11 +242,12 @@ func KeyUsage(cfg UsageConfig) http.HandlerFunc {
 // of how far back `from` reaches.
 func AdminKeyUsageRollup(cfg AdminConfig) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if cfg.AdminKey == "" || cfg.DB == nil {
+		configured, ok := isAdminAuthenticated(r, cfg.AdminKey)
+		if !configured || cfg.DB == nil {
 			httputil.WriteErrorCtx(r.Context(), w, http.StatusServiceUnavailable, httputil.UNAVAILABLE, "admin usage endpoint is not configured")
 			return
 		}
-		if !validAdminKey(cfg.AdminKey, r.Header.Get("X-Admin-Key")) {
+		if !ok {
 			httputil.WriteErrorCtx(r.Context(), w, http.StatusUnauthorized, httputil.UNAUTHORIZED, "invalid or missing admin key")
 			return
 		}
