@@ -257,12 +257,18 @@ func main() {
 		defer usageStop()
 	}
 
-	// Start async audit log writer (issue #162). Batches entries every 500ms
-	// and inserts them in bulk — zero latency added to the request path.
+	// Start async audit log writer (issue #162, #800). Batches entries every 500ms,
+	// retries transient DB failures with exponential backoff, and optionally spills
+	// exhausted batches to AUDIT_FALLBACK_PATH.
 	var auditWriter *middleware.AuditWriter
 	if pool != nil {
-		auditWriter = middleware.NewAuditWriter(
-			pool, slog.Default(), 500*time.Millisecond, 100, 10000,
+		auditWriter = middleware.NewAuditWriterWithConfig(
+			pool, slog.Default(), middleware.AuditWriterConfig{
+				FlushInterval: 500 * time.Millisecond,
+				BatchSize:     100,
+				ChannelCap:    10000,
+				FallbackPath:  os.Getenv("AUDIT_FALLBACK_PATH"),
+			},
 		)
 		defer auditWriter.Close()
 	}

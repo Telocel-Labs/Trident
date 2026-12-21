@@ -196,6 +196,29 @@ var (
 		Name: "trident_retention_rows_deleted_total",
 		Help: "Rows deleted by the periodic retention job, by table.",
 	}, []string{"table"})
+
+	// Audit log delivery observability (issue #800): audit_log backs both
+	// security auditing (#609) and usage_rollup / GET /v1/usage, so any
+	// dropped entry or insert failure must be visible and alertable.
+	AuditLogDroppedTotal = promauto.With(Registry).NewCounterVec(prometheus.CounterOpts{
+		Name: "trident_audit_log_dropped_total",
+		Help: "Total audit log entries dropped, by reason.",
+	}, []string{"reason"}) // reason: channel_full | retry_exhausted | fallback_failed
+
+	AuditLogInsertFailuresTotal = promauto.With(Registry).NewCounter(prometheus.CounterOpts{
+		Name: "trident_audit_log_insert_failures_total",
+		Help: "Total failed audit log batch insert attempts to PostgreSQL.",
+	})
+
+	AuditLogRetriesTotal = promauto.With(Registry).NewCounter(prometheus.CounterOpts{
+		Name: "trident_audit_log_retries_total",
+		Help: "Total audit log batch insert retry attempts after transient failures.",
+	})
+
+	AuditLogSpilledTotal = promauto.With(Registry).NewCounter(prometheus.CounterOpts{
+		Name: "trident_audit_log_spilled_total",
+		Help: "Total audit log entries spilled to the durable fallback file after retries were exhausted.",
+	})
 )
 
 // PollDBPool periodically snapshots pool.Stat() into the DB pool gauges

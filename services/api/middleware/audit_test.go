@@ -1,14 +1,24 @@
 package middleware
 
 import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Depo-dev/trident/services/api/internal/metrics"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func newTestLogger() *slog.Logger {
@@ -376,5 +386,170 @@ func TestAuditMiddleware_CreatesEntry(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timeout waiting for audit entry")
+	}
+}
+
+func TestAuditWriter_BackpressureIncrementsDroppedMetric(t *testing.T) {
+	before := testutil.ToFloat64(metrics.AuditLogDroppedTotal.WithLabelValues("channel_full"))
+
+	aw := &AuditWriter{
+		ch:     make(chan AuditEntry, 1),
+		logger: newTestLogger(),
+	}
+	// Fill the single channel slot.
+	aw.ch <- AuditEntry{Endpoint: "/v1/events"}
+
+	// Next write must drop non-blockingly and increment the channel_full metric.
+	aw.Write(AuditEntry{Endpoint: "/v1/events/dropped"})
+
+	after := testutil.ToFloat64(metrics.AuditLogDroppedTotal.WithLabelValues("channel_full"))
+	if after-before != 1 {
+		t.Fatalf("AuditLogDroppedTotal{reason=channel_full} delta = %v, want 1", after-before)
+	}
+}
+
+func TestAuditWriter_TransientDBOutageLosesNoEntries(t *testing.T) {
+	droppedBefore := testutil.ToFloat64(metrics.AuditLogDroppedTotal.WithLabelValues("retry_exhausted"))
+	failuresBefore := testutil.ToFloat64(metrics.AuditLogInsertFailuresTotal)
+	retriesBefore := testutil.ToFloat64(metrics.AuditLogRetriesTotal)
+
+	var (
+		mu       sync.Mutex
+		inserted []AuditEntry
+		attempts atomic.Int32
+	)
+
+	// Simulate a DB outage for the first 3 insert attempts (shorter than MaxRetries=5).
+	aw := NewAuditWriterWithConfig(nil, newTestLogger(), AuditWriterConfig{
+		FlushInterval:  10 * time.Millisecond,
+		BatchSize:      10,
+		ChannelCap:     100,
+		MaxRetries:     5,
+		InitialBackoff: 5 * time.Millisecond,
+		MaxBackoff:     20 * time.Millisecond,
+		InsertFunc: func(_ context.Context, batch []AuditEntry) error {
+			if attempts.Add(1) <= 3 {
+				return errors.New("connection refused: simulated DB outage")
+			}
+			mu.Lock()
+			inserted = append(inserted, batch...)
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	const totalEntries = 5
+	for i := 0; i < totalEntries; i++ {
+		aw.Write(AuditEntry{
+			Endpoint:   "/v1/events",
+			Method:     http.MethodGet,
+			StatusCode: http.StatusOK,
+			RequestID:  "req-" + string(rune('a'+i)),
+			Timestamp:  time.Now().UTC(),
+		})
+	}
+	aw.Close()
+
+	mu.Lock()
+	gotCount := len(inserted)
+	mu.Unlock()
+
+	if gotCount != totalEntries {
+		t.Fatalf("inserted %d entries after transient outage, want %d (zero loss)", gotCount, totalEntries)
+	}
+
+	droppedAfter := testutil.ToFloat64(metrics.AuditLogDroppedTotal.WithLabelValues("retry_exhausted"))
+	if droppedAfter != droppedBefore {
+		t.Errorf("expected no dropped entries, got delta %v", droppedAfter-droppedBefore)
+	}
+
+	failuresAfter := testutil.ToFloat64(metrics.AuditLogInsertFailuresTotal)
+	if failuresAfter-failuresBefore < 3 {
+		t.Errorf("expected at least 3 insert failures recorded, got delta %v", failuresAfter-failuresBefore)
+	}
+
+	retriesAfter := testutil.ToFloat64(metrics.AuditLogRetriesTotal)
+	if retriesAfter-retriesBefore < 3 {
+		t.Errorf("expected at least 3 retries recorded, got delta %v", retriesAfter-retriesBefore)
+	}
+}
+
+func TestAuditWriter_RetryExhaustedIncrementsDroppedMetric(t *testing.T) {
+	droppedBefore := testutil.ToFloat64(metrics.AuditLogDroppedTotal.WithLabelValues("retry_exhausted"))
+
+	aw := NewAuditWriterWithConfig(nil, newTestLogger(), AuditWriterConfig{
+		FlushInterval:  10 * time.Millisecond,
+		BatchSize:      10,
+		ChannelCap:     100,
+		MaxRetries:     2,
+		InitialBackoff: 2 * time.Millisecond,
+		MaxBackoff:     5 * time.Millisecond,
+		InsertFunc: func(_ context.Context, _ []AuditEntry) error {
+			return errors.New("persistent DB failure")
+		},
+	})
+
+	aw.Write(AuditEntry{Endpoint: "/v1/events", Method: "GET", StatusCode: 200})
+	aw.Write(AuditEntry{Endpoint: "/v1/events", Method: "GET", StatusCode: 401})
+	aw.Close()
+
+	droppedAfter := testutil.ToFloat64(metrics.AuditLogDroppedTotal.WithLabelValues("retry_exhausted"))
+	if droppedAfter-droppedBefore != 2 {
+		t.Fatalf("AuditLogDroppedTotal{reason=retry_exhausted} delta = %v, want 2", droppedAfter-droppedBefore)
+	}
+}
+
+func TestAuditWriter_RetryExhaustedSpillsToFallbackFile(t *testing.T) {
+	spilledBefore := testutil.ToFloat64(metrics.AuditLogSpilledTotal)
+	droppedBefore := testutil.ToFloat64(metrics.AuditLogDroppedTotal.WithLabelValues("retry_exhausted"))
+
+	fallbackPath := filepath.Join(t.TempDir(), "audit-fallback.jsonl")
+	aw := NewAuditWriterWithConfig(nil, newTestLogger(), AuditWriterConfig{
+		FlushInterval:  10 * time.Millisecond,
+		BatchSize:      10,
+		ChannelCap:     100,
+		MaxRetries:     2,
+		InitialBackoff: 2 * time.Millisecond,
+		MaxBackoff:     5 * time.Millisecond,
+		FallbackPath:   fallbackPath,
+		InsertFunc: func(_ context.Context, _ []AuditEntry) error {
+			return errors.New("persistent DB failure")
+		},
+	})
+
+	aw.Write(AuditEntry{Endpoint: "/v1/events", Method: "GET", StatusCode: 200, RequestID: "spill-1"})
+	aw.Write(AuditEntry{Endpoint: "/v1/api-keys", Method: "POST", StatusCode: 401, RequestID: "spill-2"})
+	aw.Close()
+
+	spilledAfter := testutil.ToFloat64(metrics.AuditLogSpilledTotal)
+	if spilledAfter-spilledBefore != 2 {
+		t.Fatalf("AuditLogSpilledTotal delta = %v, want 2", spilledAfter-spilledBefore)
+	}
+
+	droppedAfter := testutil.ToFloat64(metrics.AuditLogDroppedTotal.WithLabelValues("retry_exhausted"))
+	if droppedAfter != droppedBefore {
+		t.Errorf("expected no retry_exhausted drops when fallback succeeded, got delta %v", droppedAfter-droppedBefore)
+	}
+
+	f, err := os.Open(fallbackPath)
+	if err != nil {
+		t.Fatalf("open fallback file: %v", err)
+	}
+	defer f.Close()
+
+	var entries []AuditEntry
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		var e AuditEntry
+		if err := json.Unmarshal(scanner.Bytes(), &e); err != nil {
+			t.Fatalf("unmarshal fallback line: %v", err)
+		}
+		entries = append(entries, e)
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("scan fallback file: %v", err)
+	}
+	if len(entries) != 2 || entries[0].RequestID != "spill-1" || entries[1].RequestID != "spill-2" {
+		t.Fatalf("unexpected fallback entries: %+v", entries)
 	}
 }

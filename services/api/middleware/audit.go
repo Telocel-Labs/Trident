@@ -1,14 +1,19 @@
 package middleware
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Depo-dev/trident/services/api/internal/metrics"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -43,14 +48,43 @@ type AuditEntry struct {
 	AuthSource string
 }
 
+const (
+	defaultAuditFlushInterval  = 500 * time.Millisecond
+	defaultAuditBatchSize      = 100
+	defaultAuditChannelCap     = 10000
+	defaultAuditMaxRetries     = 5
+	defaultAuditInitialBackoff = 100 * time.Millisecond
+	defaultAuditMaxBackoff     = 5 * time.Second
+)
+
+// AuditWriterConfig configures AuditWriter batching, retries, and durable fallback.
+type AuditWriterConfig struct {
+	FlushInterval  time.Duration
+	BatchSize      int
+	ChannelCap     int
+	MaxRetries     int
+	InitialBackoff time.Duration
+	MaxBackoff     time.Duration
+	// FallbackPath is an optional path to a JSONL file where failed batches are
+	// appended with fsync if all DB insert retries are exhausted.
+	FallbackPath string
+	// InsertFunc overrides the database insert function (primarily for tests).
+	InsertFunc func(ctx context.Context, batch []AuditEntry) error
+}
+
 // AuditWriter asynchronously writes audit log entries to PostgreSQL.
 type AuditWriter struct {
-	ch      chan AuditEntry
-	pool    *pgxpool.Pool
-	logger  *slog.Logger
-	wg      sync.WaitGroup
-	closed  bool
-	closeMu sync.Mutex
+	ch             chan AuditEntry
+	pool           *pgxpool.Pool
+	logger         *slog.Logger
+	maxRetries     int
+	initialBackoff time.Duration
+	maxBackoff     time.Duration
+	fallbackPath   string
+	insertFn       func(ctx context.Context, batch []AuditEntry) error
+	wg             sync.WaitGroup
+	closed         bool
+	closeMu        sync.Mutex
 }
 
 // NewAuditWriter creates a new AuditWriter with a buffered channel.
@@ -58,29 +92,60 @@ type AuditWriter struct {
 // batchSize: max entries per batch (default 100)
 // channelCap: channel capacity (default 10000)
 func NewAuditWriter(pool *pgxpool.Pool, logger *slog.Logger, flushInterval time.Duration, batchSize int, channelCap int) *AuditWriter {
-	if flushInterval <= 0 {
-		flushInterval = 500 * time.Millisecond
+	return NewAuditWriterWithConfig(pool, logger, AuditWriterConfig{
+		FlushInterval: flushInterval,
+		BatchSize:     batchSize,
+		ChannelCap:    channelCap,
+	})
+}
+
+// NewAuditWriterWithConfig creates a new AuditWriter with configurable retry
+// backoff and durable JSONL fallback behavior.
+func NewAuditWriterWithConfig(pool *pgxpool.Pool, logger *slog.Logger, cfg AuditWriterConfig) *AuditWriter {
+	if logger == nil {
+		logger = slog.Default()
 	}
-	if batchSize <= 0 {
-		batchSize = 100
+	if cfg.FlushInterval <= 0 {
+		cfg.FlushInterval = defaultAuditFlushInterval
 	}
-	if channelCap <= 0 {
-		channelCap = 10000
+	if cfg.BatchSize <= 0 {
+		cfg.BatchSize = defaultAuditBatchSize
+	}
+	if cfg.ChannelCap <= 0 {
+		cfg.ChannelCap = defaultAuditChannelCap
+	}
+	if cfg.MaxRetries <= 0 {
+		cfg.MaxRetries = defaultAuditMaxRetries
+	}
+	if cfg.InitialBackoff <= 0 {
+		cfg.InitialBackoff = defaultAuditInitialBackoff
+	}
+	if cfg.MaxBackoff <= 0 {
+		cfg.MaxBackoff = defaultAuditMaxBackoff
+	}
+	if cfg.MaxBackoff < cfg.InitialBackoff {
+		cfg.MaxBackoff = cfg.InitialBackoff
 	}
 
 	aw := &AuditWriter{
-		ch:     make(chan AuditEntry, channelCap),
-		pool:   pool,
-		logger: logger,
+		ch:             make(chan AuditEntry, cfg.ChannelCap),
+		pool:           pool,
+		logger:         logger,
+		maxRetries:     cfg.MaxRetries,
+		initialBackoff: cfg.InitialBackoff,
+		maxBackoff:     cfg.MaxBackoff,
+		fallbackPath:   cfg.FallbackPath,
+		insertFn:       cfg.InsertFunc,
 	}
 
 	aw.wg.Add(1)
-	go aw.run(flushInterval, batchSize)
+	go aw.run(cfg.FlushInterval, cfg.BatchSize)
 
 	return aw
 }
 
-// Write enqueues an audit entry. Non-blocking: drops entry with warning if channel full.
+// Write enqueues an audit entry. Non-blocking: drops entry with warning and
+// increments the dropped counter if channel is full.
 func (aw *AuditWriter) Write(entry AuditEntry) {
 	aw.closeMu.Lock()
 	defer aw.closeMu.Unlock()
@@ -92,6 +157,7 @@ func (aw *AuditWriter) Write(entry AuditEntry) {
 	select {
 	case aw.ch <- entry:
 	default:
+		metrics.AuditLogDroppedTotal.WithLabelValues("channel_full").Inc()
 		aw.logger.Warn("audit log channel full, dropping entry", "endpoint", entry.Endpoint)
 	}
 }
@@ -122,11 +188,7 @@ func (aw *AuditWriter) run(flushInterval time.Duration, batchSize int) {
 		if len(batch) == 0 {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := aw.insertBatch(ctx, batch); err != nil {
-			aw.logger.Error("audit log batch insert failed", "err", err, "count", len(batch))
-		}
+		aw.flushWithRetry(batch)
 		batch = batch[:0]
 	}
 
@@ -145,6 +207,106 @@ func (aw *AuditWriter) run(flushInterval time.Duration, batchSize int) {
 			flush()
 		}
 	}
+}
+
+func (aw *AuditWriter) doInsert(ctx context.Context, batch []AuditEntry) error {
+	if aw.insertFn != nil {
+		return aw.insertFn(ctx, batch)
+	}
+	return aw.insertBatch(ctx, batch)
+}
+
+func (aw *AuditWriter) flushWithRetry(batch []AuditEntry) {
+	attemptInsert := func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return aw.doInsert(ctx, batch)
+	}
+
+	err := attemptInsert()
+	if err == nil {
+		return
+	}
+	metrics.AuditLogInsertFailuresTotal.Inc()
+
+	backoff := aw.initialBackoff
+	for attempt := 1; attempt <= aw.maxRetries; attempt++ {
+		aw.logger.Warn("audit log batch insert failed, retrying",
+			"err", err,
+			"count", len(batch),
+			"attempt", attempt,
+			"max_retries", aw.maxRetries,
+			"backoff", backoff,
+		)
+		time.Sleep(backoff)
+		metrics.AuditLogRetriesTotal.Inc()
+
+		err = attemptInsert()
+		if err == nil {
+			return
+		}
+		metrics.AuditLogInsertFailuresTotal.Inc()
+
+		backoff *= 2
+		if backoff > aw.maxBackoff {
+			backoff = aw.maxBackoff
+		}
+	}
+
+	if aw.fallbackPath != "" {
+		if spillErr := aw.spillToFallback(batch); spillErr != nil {
+			metrics.AuditLogDroppedTotal.WithLabelValues("fallback_failed").Add(float64(len(batch)))
+			aw.logger.Error("audit log batch insert and fallback spill failed, dropping entries",
+				"insert_err", err,
+				"spill_err", spillErr,
+				"fallback_path", aw.fallbackPath,
+				"count", len(batch),
+			)
+			return
+		}
+		metrics.AuditLogSpilledTotal.Add(float64(len(batch)))
+		aw.logger.Warn("audit log batch insert failed after retries, spilled to fallback file",
+			"err", err,
+			"fallback_path", aw.fallbackPath,
+			"count", len(batch),
+		)
+		return
+	}
+
+	metrics.AuditLogDroppedTotal.WithLabelValues("retry_exhausted").Add(float64(len(batch)))
+	aw.logger.Error("audit log batch insert failed after retries, dropping entries",
+		"err", err,
+		"count", len(batch),
+	)
+}
+
+func (aw *AuditWriter) spillToFallback(batch []AuditEntry) error {
+	f, err := os.OpenFile(aw.fallbackPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return fmt.Errorf("open audit fallback file: %w", err)
+	}
+	defer f.Close()
+
+	bw := bufio.NewWriter(f)
+	for _, entry := range batch {
+		line, err := json.Marshal(entry)
+		if err != nil {
+			return fmt.Errorf("marshal audit entry: %w", err)
+		}
+		if _, err := bw.Write(line); err != nil {
+			return fmt.Errorf("write audit entry: %w", err)
+		}
+		if err := bw.WriteByte('\n'); err != nil {
+			return fmt.Errorf("write audit entry newline: %w", err)
+		}
+	}
+	if err := bw.Flush(); err != nil {
+		return fmt.Errorf("flush audit fallback buffer: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync audit fallback file: %w", err)
+	}
+	return nil
 }
 
 func (aw *AuditWriter) insertBatch(ctx context.Context, batch []AuditEntry) error {
