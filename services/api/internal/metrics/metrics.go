@@ -196,6 +196,18 @@ var (
 		Name: "trident_retention_rows_deleted_total",
 		Help: "Rows deleted by the periodic retention job, by table.",
 	}, []string{"table"})
+
+	// Admin authentication observability (issue #792): failed admin auth
+	// attempts and lockouts must be countable and alertable.
+	AdminAuthFailuresTotal = promauto.With(Registry).NewCounterVec(prometheus.CounterOpts{
+		Name: "trident_admin_auth_failures_total",
+		Help: "Total failed admin authentication attempts, by reason.",
+	}, []string{"reason"}) // reason: invalid_key | missing_key | ip_denied | locked_out | not_configured
+
+	AdminAuthSuccessTotal = promauto.With(Registry).NewCounterVec(prometheus.CounterOpts{
+		Name: "trident_admin_auth_success_total",
+		Help: "Total successful admin authentications, by operator.",
+	}, []string{"operator"})
 )
 
 // PollDBPool periodically snapshots pool.Stat() into the DB pool gauges

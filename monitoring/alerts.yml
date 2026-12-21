@@ -849,3 +849,23 @@ groups:
             projected.
           runbook_url: "docs/runbooks/alerts.md#tridentretentionjobfailing"
 
+  # ---------------------------------------------------------------------------
+  # Admin authentication security alerts (issue #792).
+  # ---------------------------------------------------------------------------
+  - name: trident.api.security
+    rules:
+      - alert: TridentAPIAdminAuthFailures
+        expr: increase(trident_admin_auth_failures_total[5m]) > 3
+        for: 0m
+        labels:
+          severity: critical
+          service: api
+        annotations:
+          summary: "Trident API recorded {{ $value | humanize }} failed admin auth attempts (reason={{ $labels.reason }})"
+          description: >
+            trident_admin_auth_failures_total increased more than 3 times in 5
+            minutes on {{ $labels.instance }} (reason={{ $labels.reason }}).
+            Investigate unauthorized access attempts or misconfigured operator
+            credentials on the internal admin listener.
+          runbook_url: "docs/runbooks/alerts.md#tridentapiadminauthfailures"
+

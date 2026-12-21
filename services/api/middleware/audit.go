@@ -248,9 +248,34 @@ type auditLogContextKey string
 const auditLogAPIKeyIDKey auditLogContextKey = "audit_api_key_id"
 const auditLogNetworkKey auditLogContextKey = "audit_network"
 const auditLogAuthSourceKey auditLogContextKey = "audit_auth_source"
+const auditLogStateKey auditLogContextKey = "audit_state"
+
+// auditState is a mutable holder injected by AuditMiddleware so inner
+// middlewares (NewDBAuth, AdminAuth) can attach attribution that the outer
+// AuditMiddleware observes after next.ServeHTTP returns.
+type auditState struct {
+	mu         sync.Mutex
+	apiKeyID   *uuid.UUID
+	network    string
+	authSource string
+}
+
+func auditStateFromContext(ctx context.Context) *auditState {
+	if v := ctx.Value(auditLogStateKey); v != nil {
+		if s, ok := v.(*auditState); ok {
+			return s
+		}
+	}
+	return nil
+}
 
 // WithAuditAPIKeyID stores the API key ID in the request context for audit logging.
 func WithAuditAPIKeyID(ctx context.Context, apiKeyID *uuid.UUID) context.Context {
+	if s := auditStateFromContext(ctx); s != nil {
+		s.mu.Lock()
+		s.apiKeyID = apiKeyID
+		s.mu.Unlock()
+	}
 	return context.WithValue(ctx, auditLogAPIKeyIDKey, apiKeyID)
 }
 
@@ -261,11 +286,21 @@ func AuditAPIKeyIDFromContext(ctx context.Context) *uuid.UUID {
 			return id
 		}
 	}
+	if s := auditStateFromContext(ctx); s != nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.apiKeyID
+	}
 	return nil
 }
 
 // WithAuditNetwork stores the network in the request context for audit logging.
 func WithAuditNetwork(ctx context.Context, network string) context.Context {
+	if s := auditStateFromContext(ctx); s != nil {
+		s.mu.Lock()
+		s.network = network
+		s.mu.Unlock()
+	}
 	return context.WithValue(ctx, auditLogNetworkKey, network)
 }
 
@@ -286,18 +321,25 @@ func AuditNetworkFromContext(ctx context.Context) string {
 			return n
 		}
 	}
+	if s := auditStateFromContext(ctx); s != nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.network
+	}
 	return ""
 }
 
 // WithAuditAuthSource stores a non-key-id attribution label in the request
-// context for audit logging (issue #616). It exists for auth paths that
+// context for audit logging (issue #616, #792). It exists for auth paths that
 // authenticate a request but have no api_keys row to attach via
-// WithAuditAPIKeyID, for example the legacy API_KEY_HASHES env-var path:
-// without this, such a request's audit_log row carried no attribution at
-// all beyond "some request happened". AuditAPIKeyIDFromContext and this are
-// not mutually exclusive in general, but today only the DB-backed path sets
-// the former and only the legacy path sets the latter.
+// WithAuditAPIKeyID, for example the legacy API_KEY_HASHES env-var path or
+// per-operator admin credentials ("admin:<operator>").
 func WithAuditAuthSource(ctx context.Context, source string) context.Context {
+	if s := auditStateFromContext(ctx); s != nil {
+		s.mu.Lock()
+		s.authSource = source
+		s.mu.Unlock()
+	}
 	return context.WithValue(ctx, auditLogAuthSourceKey, source)
 }
 
@@ -308,6 +350,11 @@ func AuditAuthSourceFromContext(ctx context.Context) string {
 		if s, ok := v.(string); ok {
 			return s
 		}
+	}
+	if s := auditStateFromContext(ctx); s != nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.authSource
 	}
 	return ""
 }
@@ -335,6 +382,8 @@ func AuditMiddleware(writer *AuditWriter) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
+			state := &auditState{}
+			r = r.WithContext(context.WithValue(r.Context(), auditLogStateKey, state))
 			wrapped := &auditResponseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 
 			next.ServeHTTP(wrapped, r)
