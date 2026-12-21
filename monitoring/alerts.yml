@@ -849,3 +849,39 @@ groups:
             projected.
           runbook_url: "docs/runbooks/alerts.md#tridentretentionjobfailing"
 
+  # ---------------------------------------------------------------------------
+  # Audit log durability & backpressure (issue #800): audit_log is both the
+  # security record (#609) and the source for usage_rollup / GET /v1/usage.
+  # ---------------------------------------------------------------------------
+  - name: trident.api.audit
+    rules:
+      - alert: TridentAPIAuditLogEntriesDropped
+        expr: increase(trident_audit_log_dropped_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+          service: api
+        annotations:
+          summary: "Trident API dropped {{ $value | humanize }} audit log entries (reason={{ $labels.reason }})"
+          description: >
+            trident_audit_log_dropped_total increased on {{ $labels.instance }}
+            (reason={{ $labels.reason }}). Security audit records and
+            usage_rollup / GET /v1/usage data may have gaps. Check PostgreSQL
+            availability, audit channel saturation, or fallback file permissions.
+          runbook_url: "docs/runbooks/alerts.md#tridentapiauditlogentriesdropped"
+
+      - alert: TridentAPIAuditLogInsertFailures
+        expr: increase(trident_audit_log_insert_failures_total[5m]) > 3
+        for: 2m
+        labels:
+          severity: warning
+          service: api
+        annotations:
+          summary: "Trident API audit log batch inserts are failing"
+          description: >
+            trident_audit_log_insert_failures_total increased more than 3 times
+            in 5 minutes on {{ $labels.instance }}. Failed batches are retried
+            with exponential backoff, but sustained DB errors will spill to the
+            fallback file or drop entries once retries are exhausted.
+          runbook_url: "docs/runbooks/alerts.md#tridentapiauditloginsertfailures"
+
