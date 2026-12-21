@@ -141,6 +141,198 @@ describe("useContractEvents", () => {
       expect.not.objectContaining({ refreshInterval: expect.anything() }),
     );
   });
+
+  it("keeps isLoading false and sets isRefreshing true during interval polls", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolvePoll!: (value: PaginatedEvents) => void;
+      const pollPromise = new Promise<PaginatedEvents>((resolve) => {
+        resolvePoll = resolve;
+      });
+      const updatedEvent: SorobanEvent = { ...sampleEvent, id: "evt-2" };
+      const secondPage: PaginatedEvents = {
+        events: [updatedEvent],
+        cursor: "cur2",
+        hasMore: false,
+      };
+
+      mockQueryEvents
+        .mockResolvedValueOnce(onePage)
+        .mockReturnValueOnce(pollPromise);
+
+      const { result } = renderHook(
+        () => useContractEvents({ contractId: "CTEST", refreshInterval: 3000 }),
+        { wrapper },
+      );
+
+      expect(result.current.isLoading).toBe(true);
+      expect(result.current.isRefreshing).toBe(false);
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(result.current.isLoading).toBe(false);
+      expect(result.current.isRefreshing).toBe(false);
+      expect(result.current.events).toEqual([sampleEvent]);
+
+      // Advance interval timer to trigger background poll
+      await act(async () => {
+        vi.advanceTimersByTime(3000);
+      });
+
+      // During background poll: isLoading stays false, isRefreshing is true, previous events stay in place
+      expect(result.current.isLoading).toBe(false);
+      expect(result.current.isRefreshing).toBe(true);
+      expect(result.current.events).toEqual([sampleEvent]);
+
+      await act(async () => {
+        resolvePoll(secondPage);
+        await Promise.resolve();
+      });
+
+      expect(result.current.isLoading).toBe(false);
+      expect(result.current.isRefreshing).toBe(false);
+      expect(result.current.events).toEqual([updatedEvent]);
+      expect(result.current.cursor).toBe("cur2");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps isLoading false and sets isRefreshing true during manual refresh()", async () => {
+    let resolveRefresh!: (value: PaginatedEvents) => void;
+    const refreshPromise = new Promise<PaginatedEvents>((resolve) => {
+      resolveRefresh = resolve;
+    });
+
+    mockQueryEvents
+      .mockResolvedValueOnce(onePage)
+      .mockReturnValueOnce(refreshPromise);
+
+    const { result } = renderHook(() => useContractEvents({ contractId: "CTEST" }), { wrapper });
+
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.events).toEqual([sampleEvent]);
+
+    act(() => {
+      result.current.refresh();
+    });
+
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.isRefreshing).toBe(true);
+    expect(result.current.events).toEqual([sampleEvent]);
+
+    await act(async () => {
+      resolveRefresh(emptyPage);
+      await Promise.resolve();
+    });
+
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.isRefreshing).toBe(false);
+    expect(result.current.events).toEqual([]);
+  });
+
+  it("keeps a persistent error visible across polls until a fetch succeeds", async () => {
+    vi.useFakeTimers();
+    try {
+      let rejectSecondPoll!: (err: Error) => void;
+      const secondPollPromise = new Promise<PaginatedEvents>((_, reject) => {
+        rejectSecondPoll = reject;
+      });
+      let resolveThirdPoll!: (value: PaginatedEvents) => void;
+      const thirdPollPromise = new Promise<PaginatedEvents>((resolve) => {
+        resolveThirdPoll = resolve;
+      });
+
+      mockQueryEvents
+        .mockRejectedValueOnce(new Error("initial outage"))
+        .mockReturnValueOnce(secondPollPromise)
+        .mockReturnValueOnce(thirdPollPromise);
+
+      const { result } = renderHook(
+        () => useContractEvents({ contractId: "CTEST", refreshInterval: 3000 }),
+        { wrapper },
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(result.current.isLoading).toBe(false);
+      expect(result.current.error?.message).toBe("initial outage");
+
+      // First poll starts: error must NOT be cleared while refreshing
+      await act(async () => {
+        vi.advanceTimersByTime(3000);
+      });
+
+      expect(result.current.isLoading).toBe(false);
+      expect(result.current.isRefreshing).toBe(true);
+      expect(result.current.error?.message).toBe("initial outage");
+
+      // Poll fails again
+      await act(async () => {
+        rejectSecondPoll(new Error("still failing"));
+        await Promise.resolve();
+      });
+
+      expect(result.current.isRefreshing).toBe(false);
+      expect(result.current.error?.message).toBe("still failing");
+
+      // Next poll starts: error still visible
+      await act(async () => {
+        vi.advanceTimersByTime(3000);
+      });
+
+      expect(result.current.isRefreshing).toBe(true);
+      expect(result.current.error?.message).toBe("still failing");
+
+      // Poll succeeds: error is cleared
+      await act(async () => {
+        resolveThirdPoll(onePage);
+        await Promise.resolve();
+      });
+
+      expect(result.current.isRefreshing).toBe(false);
+      expect(result.current.error).toBeNull();
+      expect(result.current.events).toEqual([sampleEvent]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("sets isLoading true again when query params change", async () => {
+    let resolveSecondQuery!: (value: PaginatedEvents) => void;
+    const secondQueryPromise = new Promise<PaginatedEvents>((resolve) => {
+      resolveSecondQuery = resolve;
+    });
+
+    mockQueryEvents
+      .mockResolvedValueOnce(onePage)
+      .mockReturnValueOnce(secondQueryPromise);
+
+    const { result, rerender } = renderHook(
+      ({ contractId }: { contractId: string }) => useContractEvents({ contractId }),
+      { wrapper, initialProps: { contractId: "C1" } },
+    );
+
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.events).toEqual([sampleEvent]);
+
+    rerender({ contractId: "C2" });
+
+    expect(result.current.isLoading).toBe(true);
+    expect(result.current.isRefreshing).toBe(false);
+
+    await act(async () => {
+      resolveSecondQuery(emptyPage);
+      await Promise.resolve();
+    });
+
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.events).toEqual([]);
+  });
 });
 
 // ---------------------------------------------------------------------------

@@ -7,6 +7,10 @@ description: "Version history and release notes for Trident API, SDK, and Indexe
 
 ### Changed
 
+- **`@trident-indexer/react` (`useContractEvents`): `isLoading` no longer flips to `true` on background refreshes; added `isRefreshing`.**
+
+  Previously, every `refreshInterval` poll and manual `refresh()` call set `isLoading: true` and cleared `error` to `null`, causing loading skeletons to flicker and persistent error banners to disappear on every poll. `isLoading` is now `true` only for the initial fetch and when query params change, while `isRefreshing` tracks in-flight background polls and manual refreshes. `error` remains visible across failed polls until a fetch succeeds.
+
 - **`next_cursor` now serialises identically on every list endpoint** (wire-format change to `GET /v1/admin/contracts`).
 
   `GET /v1/admin/contracts` previously tagged `next_cursor` with `omitempty`, so the field **disappeared** from the response object on the last page. Every other list endpoint (`GET /v1/events`, `GET /v1/api-keys`, `GET /v1/webhooks`) emitted an explicit `null`. The `omitempty` has been dropped, so all list endpoints now agree:
