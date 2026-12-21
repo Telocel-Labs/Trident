@@ -94,8 +94,14 @@ SDK's `QueryEventsParams` (`contractId`, `topic0`, `ledgerFrom`,
 `ledgerTo`, `limit`, …) plus an optional `refreshInterval` (milliseconds;
 no auto-refresh by default).
 
-Returns `{ events, cursor, hasMore, isLoading, error, refresh }` —
-`refresh()` triggers a manual re-fetch with the same params.
+Returns `{ events, cursor, hasMore, isLoading, isRefreshing, error, refresh }`:
+
+- `isLoading` — `true` only until the first load completes (or after query
+  params change), so skeletons/spinners do not flash on background polls.
+- `isRefreshing` — `true` while a background `refreshInterval` poll or a
+  manual `refresh()` call is in flight; existing `events` stay in place and
+  any `error` remains visible until a subsequent fetch succeeds.
+- `refresh()` — triggers a manual re-fetch with the same params.
 
 ### `useSubscription(params)`
 

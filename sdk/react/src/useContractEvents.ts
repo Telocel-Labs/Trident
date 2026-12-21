@@ -11,7 +11,10 @@ export interface UseContractEventsResult {
   events: SorobanEvent[];
   cursor: string | null;
   hasMore: boolean;
+  /** True only during the initial load or after query params change. */
   isLoading: boolean;
+  /** True during background interval polls and manual `refresh()` calls. */
+  isRefreshing: boolean;
   error: Error | null;
   /** Manually trigger a re-fetch. */
   refresh: () => void;
@@ -22,12 +25,14 @@ type State = {
   cursor: string | null;
   hasMore: boolean;
   isLoading: boolean;
+  isRefreshing: boolean;
   error: Error | null;
   fetchKey: number;
 };
 
 type Action =
   | { type: "FETCH_START" }
+  | { type: "REFRESH_START" }
   | { type: "FETCH_SUCCESS"; payload: PaginatedEvents }
   | { type: "FETCH_ERROR"; error: Error }
   | { type: "REFRESH" };
@@ -35,17 +40,21 @@ type Action =
 function reducer(state: State, action: Action): State {
   switch (action.type) {
     case "FETCH_START":
-      return { ...state, isLoading: true, error: null };
+      return { ...state, isLoading: true, isRefreshing: false };
+    case "REFRESH_START":
+      return { ...state, isRefreshing: true };
     case "FETCH_SUCCESS":
       return {
         ...state,
         isLoading: false,
+        isRefreshing: false,
+        error: null,
         events: action.payload.events,
         cursor: action.payload.cursor,
         hasMore: action.payload.hasMore,
       };
     case "FETCH_ERROR":
-      return { ...state, isLoading: false, error: action.error };
+      return { ...state, isLoading: false, isRefreshing: false, error: action.error };
     case "REFRESH":
       return { ...state, fetchKey: state.fetchKey + 1 };
   }
@@ -56,26 +65,39 @@ const initialState: State = {
   cursor: null,
   hasMore: false,
   isLoading: true,
+  isRefreshing: false,
   error: null,
   fetchKey: 0,
 };
+
+function serializeQueryParams(params: QueryEventsParams): string {
+  const entries = Object.entries(params)
+    .filter(([, value]) => value !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return JSON.stringify(entries);
+}
 
 export function useContractEvents(
   params: UseContractEventsParams,
 ): UseContractEventsResult {
   const client = useTridentClient();
   const [state, dispatch] = useReducer(reducer, initialState);
-  const paramsRef = useRef(params);
-  paramsRef.current = params;
+  const { refreshInterval, ...queryParams } = params;
+  const paramsKey = serializeQueryParams(queryParams);
+
+  const queryParamsRef = useRef<QueryEventsParams>(queryParams);
+  queryParamsRef.current = queryParams;
+
+  const lastQueryRef = useRef<{ client: typeof client; paramsKey: string } | null>(null);
+  const lastFetchKeyRef = useRef<number>(state.fetchKey);
 
   useEffect(() => {
     let cancelled = false;
 
-    async function fetchEvents() {
-      dispatch({ type: "FETCH_START" });
+    async function fetchEvents(isRefresh: boolean) {
+      dispatch({ type: isRefresh ? "REFRESH_START" : "FETCH_START" });
       try {
-        const { refreshInterval: _, ...queryParams } = paramsRef.current;
-        const result = await client.queryEvents(queryParams);
+        const result = await client.queryEvents(queryParamsRef.current);
         if (!cancelled) {
           dispatch({ type: "FETCH_SUCCESS", payload: result });
         }
@@ -89,11 +111,25 @@ export function useContractEvents(
       }
     }
 
-    fetchEvents();
+    const isNewQuery =
+      lastQueryRef.current === null ||
+      lastQueryRef.current.client !== client ||
+      lastQueryRef.current.paramsKey !== paramsKey;
+    const isManualRefresh = state.fetchKey !== lastFetchKeyRef.current;
 
-    const { refreshInterval } = paramsRef.current;
+    lastQueryRef.current = { client, paramsKey };
+    lastFetchKeyRef.current = state.fetchKey;
+
+    if (isNewQuery) {
+      fetchEvents(false);
+    } else if (isManualRefresh) {
+      fetchEvents(true);
+    }
+
     if (refreshInterval && refreshInterval > 0) {
-      const timer = setInterval(fetchEvents, refreshInterval);
+      const timer = setInterval(() => {
+        fetchEvents(true);
+      }, refreshInterval);
       return () => {
         cancelled = true;
         clearInterval(timer);
@@ -103,15 +139,14 @@ export function useContractEvents(
     return () => {
       cancelled = true;
     };
-  // fetchKey is how manual refresh triggers a re-run
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, state.fetchKey]);
+  }, [client, paramsKey, refreshInterval, state.fetchKey]);
 
   return {
     events: state.events,
     cursor: state.cursor,
     hasMore: state.hasMore,
     isLoading: state.isLoading,
+    isRefreshing: state.isRefreshing,
     error: state.error,
     refresh: () => dispatch({ type: "REFRESH" }),
   };
