@@ -4,7 +4,20 @@ use trident_common::TridentError;
 #[derive(Debug)]
 pub struct Config {
     pub database_url: String,
+    /// Total default Postgres connection budget across all indexer pools
+    /// (issue #797). Used as the fallback budget when per-role overrides are
+    /// unset.
     pub db_pool_size: u32,
+    /// Dedicated Postgres pool size for the ingest poll loop / Streamer
+    /// (`INDEXER_DB_INGEST_POOL_SIZE`, issue #797).
+    pub db_ingest_pool_size: u32,
+    /// Dedicated Postgres pool size for the outbox relay and `/readyz` health
+    /// probes (`INDEXER_DB_RELAY_POOL_SIZE`, issue #797).
+    pub db_relay_pool_size: u32,
+    /// Dedicated Postgres pool size for background maintenance jobs:
+    /// reconciliation, partition maintenance, and retention pruning
+    /// (`INDEXER_DB_MAINTENANCE_POOL_SIZE`, issue #797).
+    pub db_maintenance_pool_size: u32,
     pub redis_url: String,
     /// Primary RPC endpoint — always the first entry of `stellar_rpc_urls`.
     pub stellar_rpc_url: String,
@@ -159,9 +172,36 @@ impl std::fmt::Debug for RpcHeaderConfig {
     }
 }
 
-/// Default Postgres pool size for the indexer. It is a single writer with low
-/// write concurrency, so a small pool is correct (issue #87).
-const DEFAULT_DB_POOL_SIZE: u32 = 3;
+/// Default total Postgres connection budget across the indexer's isolated
+/// role pools (ingest=4, relay=3, maintenance=3; issue #797).
+pub const DEFAULT_DB_POOL_SIZE: u32 = 10;
+/// Default dedicated connections for the ingest poll loop (`Streamer`).
+pub const DEFAULT_DB_INGEST_POOL_SIZE: u32 = 4;
+/// Default dedicated connections for the outbox relay + `/readyz` health checks.
+pub const DEFAULT_DB_RELAY_POOL_SIZE: u32 = 3;
+/// Default dedicated connections for reconciliation, partition maintenance, and retention.
+pub const DEFAULT_DB_MAINTENANCE_POOL_SIZE: u32 = 3;
+
+/// Split a total connection budget across `(ingest, relay, maintenance)` pools,
+/// guaranteeing at least 1 connection per role even for small budgets (issue #797).
+pub fn derive_role_pool_sizes(total: u32) -> (u32, u32, u32) {
+    if total == DEFAULT_DB_POOL_SIZE {
+        return (
+            DEFAULT_DB_INGEST_POOL_SIZE,
+            DEFAULT_DB_RELAY_POOL_SIZE,
+            DEFAULT_DB_MAINTENANCE_POOL_SIZE,
+        );
+    }
+    if total <= 3 {
+        return (1, 1, 1);
+    }
+    // Allocate ~40% to ingest (minimum 2 when total >= 4), ~30% to relay, remainder to maintenance.
+    let ingest = ((total as u64 * 4 + 5) / 10).clamp(2, total as u64 - 2) as u32;
+    let remaining = total - ingest;
+    let relay = (remaining / 2).max(1);
+    let maintenance = (remaining - relay).max(1);
+    (ingest, relay, maintenance)
+}
 
 impl Config {
     pub fn from_env() -> Result<Self, TridentError> {
@@ -388,6 +428,16 @@ impl Config {
                 .ok()
                 .map(|raw| parse_bounded_u64_raw("EVENT_RETENTION_DAYS", &raw, 1, 3_650));
         let db_pool_size = parse_pool_size("INDEXER_DB_POOL_SIZE", DEFAULT_DB_POOL_SIZE);
+        let (derived_ingest, derived_relay, derived_maintenance) = derive_role_pool_sizes(
+            db_pool_size
+                .as_ref()
+                .copied()
+                .unwrap_or(DEFAULT_DB_POOL_SIZE),
+        );
+        let db_ingest_pool_size = parse_pool_size("INDEXER_DB_INGEST_POOL_SIZE", derived_ingest);
+        let db_relay_pool_size = parse_pool_size("INDEXER_DB_RELAY_POOL_SIZE", derived_relay);
+        let db_maintenance_pool_size =
+            parse_pool_size("INDEXER_DB_MAINTENANCE_POOL_SIZE", derived_maintenance);
         // #215 names redis_stream_maxlen among the knobs that must be
         // range-checked. These three previously used
         // `.ok().and_then(|s| s.parse().ok()).unwrap_or(default)`, which
@@ -457,9 +507,19 @@ impl Config {
                 errors.push(format!("[indexer] {key}: {e}"));
             }
         }
-        // db_pool_size is u32, separate from the u64 batch above.
-        if let Err(e) = db_pool_size.as_ref() {
-            errors.push(format!("[indexer] INDEXER_DB_POOL_SIZE: {e}"));
+        // db_pool_size and per-role pool sizes are u32, separate from the u64 batch above.
+        for (key, res) in [
+            ("INDEXER_DB_POOL_SIZE", db_pool_size.as_ref()),
+            ("INDEXER_DB_INGEST_POOL_SIZE", db_ingest_pool_size.as_ref()),
+            ("INDEXER_DB_RELAY_POOL_SIZE", db_relay_pool_size.as_ref()),
+            (
+                "INDEXER_DB_MAINTENANCE_POOL_SIZE",
+                db_maintenance_pool_size.as_ref(),
+            ),
+        ] {
+            if let Err(e) = res {
+                errors.push(format!("[indexer] {key}: {e}"));
+            }
         }
         // Presence-optional: unset stays None (retention disabled), but a set
         // value that is malformed or out of range is fatal like every other
@@ -555,13 +615,20 @@ impl Config {
         let statement_timeout_ms = statement_timeout_ms.unwrap();
         let idle_in_transaction_timeout_ms = idle_in_transaction_timeout_ms.unwrap();
         let token_metadata_refresh_interval_secs = token_metadata_refresh_interval_secs.unwrap();
-        let db_pool_size = db_pool_size.unwrap();
+        let db_pool_size = db_pool_size.unwrap_or(DEFAULT_DB_POOL_SIZE);
+        let db_ingest_pool_size = db_ingest_pool_size.unwrap_or(DEFAULT_DB_INGEST_POOL_SIZE);
+        let db_relay_pool_size = db_relay_pool_size.unwrap_or(DEFAULT_DB_RELAY_POOL_SIZE);
+        let db_maintenance_pool_size =
+            db_maintenance_pool_size.unwrap_or(DEFAULT_DB_MAINTENANCE_POOL_SIZE);
         // Safe: any Err above was pushed into `errors` and we bailed.
         let event_retention_days = event_retention_days.and_then(Result::ok);
 
         Ok(Self {
             database_url: database_url.unwrap(),
             db_pool_size,
+            db_ingest_pool_size,
+            db_relay_pool_size,
+            db_maintenance_pool_size,
             redis_url: redis_url.unwrap(),
             stellar_rpc_url: stellar_rpc_urls[0].clone(),
             stellar_rpc_urls,
@@ -632,6 +699,9 @@ impl Config {
             max_events_per_poll = self.max_events_per_poll,
             db_batch_size = self.db_batch_size,
             db_pool_size = self.db_pool_size,
+            db_ingest_pool_size = self.db_ingest_pool_size,
+            db_relay_pool_size = self.db_relay_pool_size,
+            db_maintenance_pool_size = self.db_maintenance_pool_size,
             redis_stream_maxlen = self.redis_stream_maxlen,
             metrics_port = self.metrics_port,
             health_port = self.health_port,
@@ -2059,5 +2129,51 @@ mod tests {
             let cfg = Config::from_env().unwrap();
             assert_eq!(cfg.network, "testnet");
         });
+    }
+
+    #[test]
+    fn default_role_pool_sizes_are_separated_and_sized_for_concurrency() {
+        let vars = required_vars();
+        with_env(&vars, || {
+            env::remove_var("INDEXER_DB_POOL_SIZE");
+            env::remove_var("INDEXER_DB_INGEST_POOL_SIZE");
+            env::remove_var("INDEXER_DB_RELAY_POOL_SIZE");
+            env::remove_var("INDEXER_DB_MAINTENANCE_POOL_SIZE");
+            let cfg = Config::from_env().unwrap();
+            assert_eq!(cfg.db_pool_size, DEFAULT_DB_POOL_SIZE);
+            assert_eq!(cfg.db_ingest_pool_size, DEFAULT_DB_INGEST_POOL_SIZE);
+            assert_eq!(cfg.db_relay_pool_size, DEFAULT_DB_RELAY_POOL_SIZE);
+            assert_eq!(
+                cfg.db_maintenance_pool_size,
+                DEFAULT_DB_MAINTENANCE_POOL_SIZE
+            );
+            assert!(cfg.db_ingest_pool_size >= 4);
+            assert!(cfg.db_relay_pool_size >= 3);
+            assert!(cfg.db_maintenance_pool_size >= 3);
+        });
+    }
+
+    #[test]
+    fn per_role_pool_env_overrides_are_respected() {
+        let mut vars = required_vars();
+        vars.push(("INDEXER_DB_INGEST_POOL_SIZE", "6"));
+        vars.push(("INDEXER_DB_RELAY_POOL_SIZE", "4"));
+        vars.push(("INDEXER_DB_MAINTENANCE_POOL_SIZE", "2"));
+        with_env(&vars, || {
+            let cfg = Config::from_env().unwrap();
+            assert_eq!(cfg.db_ingest_pool_size, 6);
+            assert_eq!(cfg.db_relay_pool_size, 4);
+            assert_eq!(cfg.db_maintenance_pool_size, 2);
+        });
+    }
+
+    #[test]
+    fn derive_role_pool_sizes_guarantees_minimum_one_per_role() {
+        assert_eq!(derive_role_pool_sizes(1), (1, 1, 1));
+        assert_eq!(derive_role_pool_sizes(3), (1, 1, 1));
+        assert_eq!(derive_role_pool_sizes(10), (4, 3, 3));
+        let (i, r, m) = derive_role_pool_sizes(20);
+        assert_eq!(i + r + m, 20);
+        assert!(i >= 2 && r >= 1 && m >= 1);
     }
 }

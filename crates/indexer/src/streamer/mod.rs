@@ -2110,7 +2110,10 @@ mod tests {
         Config {
             stellar_rpc_url: rpc_url.clone(),
             database_url: db_url.to_string(),
-            db_pool_size: 3,
+            db_pool_size: 10,
+            db_ingest_pool_size: 4,
+            db_relay_pool_size: 3,
+            db_maintenance_pool_size: 3,
             redis_url: redis_url.to_string(),
             network: "testnet".to_string(),
             max_reorg_depth: 128,

@@ -1,6 +1,5 @@
 use clap::{Parser, Subcommand};
 use opentelemetry_otlp::WithExportConfig;
-use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use std::time::Duration;
 use tokio::time;
@@ -422,33 +421,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     metrics::install(cfg.metrics_port)?;
 
-    // Set statement_timeout and idle_in_transaction_session_timeout on every
-    // new connection so a pathological query or leaked transaction cannot hold
-    // the pool indefinitely (#249).
+    // Build separate Postgres pools for ingest, relay (+health), and
+    // maintenance (reconciliation, partition maintenance, retention) so long
+    // maintenance queries never stall the live poll loop (issue #797).
     let stmt_timeout = cfg.statement_timeout_ms;
     let idle_timeout = cfg.idle_in_transaction_timeout_ms;
-    let db_pool = PgPoolOptions::new()
-        .max_connections(cfg.db_pool_size)
-        .after_connect(move |conn, _| {
-            Box::pin(async move {
-                sqlx::query(&format!("SET statement_timeout = '{stmt_timeout}ms'"))
-                    .execute(&mut *conn)
-                    .await?;
-                sqlx::query(&format!(
-                    "SET idle_in_transaction_session_timeout = '{idle_timeout}ms'"
-                ))
-                .execute(&mut *conn)
-                .await?;
-                Ok(())
-            })
-        })
-        .connect(&cfg.database_url)
-        .await?;
+    let pools = db::connect_indexer_pools(
+        &cfg.database_url,
+        cfg.db_ingest_pool_size,
+        cfg.db_relay_pool_size,
+        cfg.db_maintenance_pool_size,
+        stmt_timeout,
+        idle_timeout,
+    )
+    .await?;
     tracing::info!(
-        pool_size = cfg.db_pool_size,
+        ingest_pool_size = cfg.db_ingest_pool_size,
+        relay_pool_size = cfg.db_relay_pool_size,
+        maintenance_pool_size = cfg.db_maintenance_pool_size,
         statement_timeout_ms = stmt_timeout,
         idle_in_transaction_timeout_ms = idle_timeout,
-        "Database connected with timeout defaults"
+        "Database role pools connected with timeout defaults"
     );
 
     // Redis connection is owned by the outbox relay which can reconnect with backoff (issue #732).
@@ -466,8 +459,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Spawn health and readiness endpoints on HEALTH_PORT (default 8080, separate
     // from the Prometheus /metrics listener on METRICS_PORT) (#206).
+    // Uses the relay pool so /readyz and /admin/dead-letter stay responsive
+    // even when maintenance jobs saturate the maintenance pool (#797).
     let health_addr = metrics::listen_addr(cfg.health_port);
-    let health_db = db_pool.clone();
+    let health_db = pools.relay.clone();
     let health_redis_url = cfg.redis_url.clone();
     let health_network = cfg.network.clone();
     tokio::spawn(async move {
@@ -475,6 +470,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let shutdown = CancellationToken::new();
+
+    // Periodically publish per-role pool size/idle gauges and acquire-wait
+    // latency histograms (issue #797).
+    {
+        let reporter_pools = pools.clone();
+        let reporter_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            db::report_pool_metrics_loop(
+                reporter_pools,
+                Duration::from_secs(10),
+                reporter_shutdown,
+            )
+            .await;
+        });
+    }
 
     // Spawn signal watcher — cancels the token on SIGTERM or SIGINT.
     let shutdown_trigger = shutdown.clone();
@@ -506,7 +516,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // delivers them to Redis. It runs alongside the streamer and stops on the
     // same shutdown signal. Relay manages its own Redis connection with reconnect.
     let mut relay = redis_stream::relay::OutboxRelay::new_with_config(
-        db_pool.clone(),
+        pools.relay.clone(),
         cfg.redis_url.clone(),
         redis_conn,
         redis_stream::relay::RelayConfig {
@@ -542,7 +552,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .collect(),
             },
         )?;
-        let reconciler = reconcile::Reconciler::new(&cfg, db_pool.clone(), reconcile_rpc);
+        let reconciler = reconcile::Reconciler::new(&cfg, pools.maintenance.clone(), reconcile_rpc);
         let reconcile_shutdown = shutdown.clone();
         tokio::spawn(async move { reconciler.run(reconcile_shutdown).await });
     } else {
@@ -553,11 +563,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Daily partition maintenance (issue #431): keeps the events table's
     // partition ceiling ahead of the live chain tip.
-    tokio::spawn(maintain_partitions(db_pool.clone()));
+    tokio::spawn(maintain_partitions(pools.maintenance.clone()));
 
     // Daily event-retention pruning (issue #482), opt-in via EVENT_RETENTION_DAYS.
     if let Some(days) = cfg.event_retention_days {
-        tokio::spawn(run_retention_job(db_pool.clone(), days));
+        tokio::spawn(run_retention_job(pools.maintenance.clone(), days));
     }
 
     // Allow the shutdown drain to finish its in-flight work before the process
@@ -565,7 +575,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // value + a small buffer (recommended: SHUTDOWN_GRACE_SECS + 5).
     const SHUTDOWN_GRACE_SECS: u64 = 30;
 
-    let mut s = streamer::Streamer::new(cfg, db_pool).await?;
+    let mut s = streamer::Streamer::new(cfg, pools.ingest).await?;
     let result = s.run(shutdown).await;
 
     // Let the relay drain its current pass before the process exits, bounded
