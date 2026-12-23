@@ -801,6 +801,21 @@ paths:
                   nullable: true
                   description: >-
                     When the key stops authenticating (RFC 3339, must be in the future). Omit for a key that never expires. Requests with an expired key are rejected with 401 API_KEY_EXPIRED.
+                scopes:
+                  type: array
+                  description: >-
+                    What this key may call. Omit or send an empty list for
+                    every scope.
+                  items:
+                    type: string
+                    enum:
+                      - "events:read"
+                      - "streams:read"
+                      - "contracts:read"
+                      - "contracts:call"
+                      - "webhooks:read"
+                      - "webhooks:write"
+                      - "usage:read"
       responses:
         "201":
           description: API key created
@@ -959,6 +974,22 @@ paths:
                   nullable: true
                   description: >-
                     New expiry (RFC 3339, must be in the future), or null to clear it. Omit to leave unchanged. Takes effect immediately - the key is evicted from the auth cache.
+                scopes:
+                  type: array
+                  description: >-
+                    New scope set, replacing the existing one. Omit to leave
+                    unchanged. Takes effect immediately - the key is evicted
+                    from the auth cache.
+                  items:
+                    type: string
+                    enum:
+                      - "events:read"
+                      - "streams:read"
+                      - "contracts:read"
+                      - "contracts:call"
+                      - "webhooks:read"
+                      - "webhooks:write"
+                      - "usage:read"
       responses:
         "200":
           description: The updated API key
@@ -2379,6 +2410,7 @@ components:
         - last_used_at
         - request_count
         - created_at
+        - scopes
       properties:
         id:
           type: string
@@ -2415,6 +2447,21 @@ components:
         created_at:
           type: string
           format: date-time
+        scopes:
+          type: array
+          description: >-
+            What this key may call. An empty or omitted value on create
+            defaults to every scope.
+          items:
+            type: string
+            enum:
+              - "events:read"
+              - "streams:read"
+              - "contracts:read"
+              - "contracts:call"
+              - "webhooks:read"
+              - "webhooks:write"
+              - "usage:read"
 
     ListAPIKeysResponse:
       type: object

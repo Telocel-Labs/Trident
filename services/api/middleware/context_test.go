@@ -28,7 +28,7 @@ func TestAPIKeyIDFromContext_Empty(t *testing.T) {
 // (AuditAPIKeyIDFromContext) context values from the same authenticated id.
 func TestWithAuthenticatedKey_SetsAuditContext(t *testing.T) {
 	id := uuid.New()
-	ctx := withAuthenticatedKey(context.Background(), id.String(), "mainnet")
+	ctx := withAuthenticatedKey(context.Background(), id.String(), "mainnet", nil)
 
 	if got := APIKeyIDFromContext(ctx); got != id.String() {
 		t.Errorf("APIKeyIDFromContext = %q, want %q", got, id.String())
@@ -43,7 +43,7 @@ func TestWithAuthenticatedKey_SetsAuditContext(t *testing.T) {
 }
 
 func TestWithAuthenticatedKey_NonUUIDIDSkipsAuditContext(t *testing.T) {
-	ctx := withAuthenticatedKey(context.Background(), "not-a-uuid", "testnet")
+	ctx := withAuthenticatedKey(context.Background(), "not-a-uuid", "testnet", nil)
 
 	if got := APIKeyIDFromContext(ctx); got != "not-a-uuid" {
 		t.Errorf("APIKeyIDFromContext = %q, want %q", got, "not-a-uuid")

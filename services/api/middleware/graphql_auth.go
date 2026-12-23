@@ -3,6 +3,7 @@ package middleware
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -71,14 +72,14 @@ func GraphQLDBAuth(cfg DBAuthConfig) func(ctx context.Context, key string) (stri
 			return "", "", false
 		}
 
-		id, network, expiresAt, err := lookupAPIKey(ctx, cfg.DB, dbHash)
+		id, network, expiresAt, _, err := lookupAPIKey(ctx, cfg.DB, dbHash)
 		if err != nil {
 			recordLookupFailure(err)
 			return "", "", false
 		}
 
 		if cfg.Redis != nil {
-			cfg.Redis.Set(ctx, authRedisCacheKey(dbHash), id+":"+network, authCacheTTLFor(expiresAt))
+			cfg.Redis.Set(ctx, authRedisCacheKey(dbHash), id+":"+network+":", authCacheTTLFor(expiresAt))
 		}
 		if network == "" {
 			network = "testnet"
@@ -87,12 +88,14 @@ func GraphQLDBAuth(cfg DBAuthConfig) func(ctx context.Context, key string) (stri
 	}
 }
 
-// splitCachedAuth parses NewDBAuth's "<uuid>:<network>" cache value.
+// splitCachedAuth parses NewDBAuth's "<uuid>:<network>:<scopes>" cache value.
+// The scopes segment is intentionally discarded here: GraphQL connection-time
+// scope enforcement (issue #1022) is not wired up yet, left as a follow-up —
+// see the PR description.
 func splitCachedAuth(cached string) (id, network string) {
-	for i := 0; i < len(cached); i++ {
-		if cached[i] == ':' {
-			return cached[:i], cached[i+1:]
-		}
+	parts := strings.SplitN(cached, ":", 3)
+	if len(parts) >= 2 {
+		return parts[0], parts[1]
 	}
 	return cached, ""
 }

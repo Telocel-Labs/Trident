@@ -102,16 +102,16 @@ func routeBindings() []routeBinding {
 			return handlers.VersionHandler(d.pool)
 		}),
 		documented("GET", "/v1/events", func(d routeDeps) http.Handler {
-			return http.HandlerFunc(handlers.ListEvents)
+			return middleware.RequireScope(middleware.ScopeEventsRead)(http.HandlerFunc(handlers.ListEvents))
 		}),
 		documented("POST", "/v1/events/batch", func(d routeDeps) http.Handler {
-			return http.HandlerFunc(handlers.BatchGetEvents)
+			return middleware.RequireScope(middleware.ScopeEventsRead)(http.HandlerFunc(handlers.BatchGetEvents))
 		}),
 		documented("GET", "/v1/events/{id}", func(d routeDeps) http.Handler {
-			return http.HandlerFunc(handlers.GetEvent)
+			return middleware.RequireScope(middleware.ScopeEventsRead)(http.HandlerFunc(handlers.GetEvent))
 		}),
 		documented("GET", "/v1/events/stream", func(d routeDeps) http.Handler {
-			return handlers.Stream(d.redisClient)
+			return middleware.RequireScope(middleware.ScopeStreamsRead)(handlers.Stream(d.redisClient))
 		}),
 		documented("GET", "/v1/admin/db", func(d routeDeps) http.Handler {
 			return handlers.AdminDB(d.adminCfg)
@@ -123,7 +123,7 @@ func routeBindings() []routeBinding {
 			return handlers.AdminKeyUsageRollup(d.adminCfg)
 		}),
 		documented("GET", "/v1/usage", func(d routeDeps) http.Handler {
-			return handlers.KeyUsage(handlers.UsageConfig{DB: d.pool})
+			return middleware.RequireScope(middleware.ScopeUsageRead)(handlers.KeyUsage(handlers.UsageConfig{DB: d.pool}))
 		}),
 		// Admin contract registration CRUD (issue #230)
 		documented("POST", "/v1/admin/contracts", func(d routeDeps) http.Handler {
@@ -171,68 +171,68 @@ func routeBindings() []routeBinding {
 		// indexed lookups against token_events/soroban_events, cheap enough
 		// that going uncached does not need a cache of its own.
 		documented("GET", "/v1/contracts/{id}/events/schema", func(d routeDeps) http.Handler {
-			return handlers.ContractEventSchemas(d.schemaRegistryDB)
+			return middleware.RequireScope(middleware.ScopeContractsRead)(handlers.ContractEventSchemas(d.schemaRegistryDB))
 		}),
 		// ContractSpec changes only when a contract is redeployed — rare,
 		// read-only, no side effects — so it is cached (issue #221) with a TTL
 		// well above the 60s used for stats, invalidated immediately on a new
 		// event for that contract (see StartCacheInvalidator).
 		documented("GET", "/v1/contracts/{id}/spec", func(d routeDeps) http.Handler {
-			return middleware.ResponseCache(d.redisClient, contractMetadataCacheTTL,
-				middleware.DefaultCacheKey)(handlers.ContractSpec(d.schemaRegistryDB))
+			return middleware.RequireScope(middleware.ScopeContractsRead)(middleware.ResponseCache(d.redisClient, contractMetadataCacheTTL,
+				middleware.DefaultCacheKey)(handlers.ContractSpec(d.schemaRegistryDB)))
 		}),
 		// SEP-41 token metadata resolved by the indexer (issue #263). Its
 		// registration was dropped when routes moved out of main.go, leaving
 		// the handler unreachable and TokenMetadataResponse unused in the spec.
 		documented("GET", "/v1/contracts/{id}/metadata", func(d routeDeps) http.Handler {
-			return middleware.ResponseCache(d.redisClient, contractMetadataCacheTTL,
-				middleware.DefaultCacheKey)(handlers.TokenMetadata(d.pool))
+			return middleware.RequireScope(middleware.ScopeContractsRead)(middleware.ResponseCache(d.redisClient, contractMetadataCacheTTL,
+				middleware.DefaultCacheKey)(handlers.TokenMetadata(d.pool)))
 		}),
 		documented("GET", "/v1/contracts/{id}/storage", func(d routeDeps) http.Handler {
-			return handlers.ContractStorageLatest(d.schemaRegistryDB)
+			return middleware.RequireScope(middleware.ScopeContractsRead)(handlers.ContractStorageLatest(d.schemaRegistryDB))
 		}),
 		documented("GET", "/v1/contracts/{id}/storage/history", func(d routeDeps) http.Handler {
-			return handlers.ContractStorageHistory(d.schemaRegistryDB)
+			return middleware.RequireScope(middleware.ScopeContractsRead)(handlers.ContractStorageHistory(d.schemaRegistryDB))
 		}),
 		documented("GET", "/v1/stats/contracts", func(d routeDeps) http.Handler {
-			return handlers.ContractsStats(d.pool, d.redisClient)
+			return middleware.RequireScope(middleware.ScopeContractsRead)(handlers.ContractsStats(d.pool, d.redisClient))
 		}),
 		documented("POST", "/v1/contracts/{id}/call", func(d routeDeps) http.Handler {
-			return handlers.CallContract(d.sorobanCaller)
+			return middleware.RequireScope(middleware.ScopeContractsCall)(handlers.CallContract(d.sorobanCaller))
 		}),
 		documented("GET", "/v1/webhooks", func(d routeDeps) http.Handler {
-			return listWebhooksHandler(d.webhookDB)
+			return middleware.RequireScope(middleware.ScopeWebhooksRead)(listWebhooksHandler(d.webhookDB))
 		}),
 		documented("POST", "/v1/webhooks", func(d routeDeps) http.Handler {
 			// Idempotency wraps only the create route (issue #225).
-			return middleware.Idempotency(d.redisClient, middleware.DefaultIdempotencyTTL)(
-				createWebhookHandler(d.webhookDB))
+			return middleware.RequireScope(middleware.ScopeWebhooksWrite)(middleware.Idempotency(d.redisClient, middleware.DefaultIdempotencyTTL)(
+				createWebhookHandler(d.webhookDB)))
 		}),
 		documented("POST", "/v1/webhooks/{id}/rotate-secret", func(d routeDeps) http.Handler {
 			// Wrapped the same way as creation (issue #683): rotation mints
 			// a new primary secret, demoting the current one to secondary --
 			// an equally sensitive, side-effecting operation that a retried
 			// request must not perform twice.
-			return middleware.Idempotency(d.redisClient, middleware.DefaultIdempotencyTTL)(
-				rotateWebhookSecretHandler(d.webhookDB))
+			return middleware.RequireScope(middleware.ScopeWebhooksWrite)(middleware.Idempotency(d.redisClient, middleware.DefaultIdempotencyTTL)(
+				rotateWebhookSecretHandler(d.webhookDB)))
 		}),
 		documented("DELETE", "/v1/webhooks/{id}", func(d routeDeps) http.Handler {
-			return deleteWebhookHandler(d.webhookDB)
+			return middleware.RequireScope(middleware.ScopeWebhooksWrite)(deleteWebhookHandler(d.webhookDB))
 		}),
 		documented("PATCH", "/v1/webhooks/{id}/pause", func(d routeDeps) http.Handler {
-			return pauseWebhookHandler(d.webhookDB)
+			return middleware.RequireScope(middleware.ScopeWebhooksWrite)(pauseWebhookHandler(d.webhookDB))
 		}),
 		documented("PATCH", "/v1/webhooks/{id}/resume", func(d routeDeps) http.Handler {
-			return resumeWebhookHandler(d.webhookDB)
+			return middleware.RequireScope(middleware.ScopeWebhooksWrite)(resumeWebhookHandler(d.webhookDB))
 		}),
 		documented("GET", "/v1/webhooks/{id}/deliveries", func(d routeDeps) http.Handler {
-			return deliveriesWebhookHandler(d.webhookDB)
+			return middleware.RequireScope(middleware.ScopeWebhooksRead)(deliveriesWebhookHandler(d.webhookDB))
 		}),
 		documented("GET", "/v1/webhooks/{id}/dead-letters", func(d routeDeps) http.Handler {
-			return deadLettersWebhookHandler(d.webhookDB)
+			return middleware.RequireScope(middleware.ScopeWebhooksRead)(deadLettersWebhookHandler(d.webhookDB))
 		}),
 		documented("POST", "/v1/webhooks/{id}/dead-letters/{deliveryId}/replay", func(d routeDeps) http.Handler {
-			return replayDeadLetterHandler(d.webhookDB)
+			return middleware.RequireScope(middleware.ScopeWebhooksWrite)(replayDeadLetterHandler(d.webhookDB))
 		}),
 		internalOnly("GET", "/internal/status", "operator-facing internals, not part of the public v1 surface",
 			func(d routeDeps) http.Handler { return handlers.InternalStatus() }),

@@ -67,6 +67,9 @@ type APIKeyResponse struct {
 	// for a key that never expires.
 	ExpiresAt *string `json:"expires_at,omitempty"`
 	CreatedAt string  `json:"created_at"`
+	// Scopes restricts what this key may call (issue #1022); see
+	// middleware.AllScopeStrings for the full set.
+	Scopes []string `json:"scopes"`
 }
 
 // ListAPIKeysResponse is the response envelope for GET /v1/api-keys (issue
@@ -84,12 +87,20 @@ type createKeyRequest struct {
 	RateLimitTier string         `json:"rate_limit_tier"`
 	CreatedBy     string         `json:"created_by"`
 	ExpiresAt     optionalExpiry `json:"expires_at"`
+	// Scopes is optional on create; an absent or empty list defaults to every
+	// scope (issue #1022), matching the permissive default existing keys got
+	// from migration 0046's backfill.
+	Scopes []string `json:"scopes"`
 }
 
 type updateKeyRequest struct {
 	Label         *string        `json:"label"`
 	RateLimitTier *string        `json:"rate_limit_tier"`
 	ExpiresAt     optionalExpiry `json:"expires_at"`
+	// Scopes is a pointer so omitting the field leaves scopes unchanged,
+	// matching the absent-vs-explicit pattern ExpiresAt already uses; an
+	// explicit (possibly empty) list replaces the set.
+	Scopes *[]string `json:"scopes"`
 }
 
 type rotateKeyRequest struct {
@@ -97,6 +108,25 @@ type rotateKeyRequest struct {
 }
 
 var errInvalidExpiry = errors.New("expires_at must be a future RFC 3339 timestamp or null")
+
+// validateScopes rejects an unknown scope string (issue #1022) and returns
+// middleware.AllScopeStrings() when scopes is empty, so an omitted or empty
+// scopes field means "every scope" rather than "no scope" — a key created
+// without specifying scopes must not be silently locked out of every route.
+func validateScopes(scopes []string) ([]string, *validation.ValidationError) {
+	if len(scopes) == 0 {
+		return middleware.AllScopeStrings(), nil
+	}
+	for _, s := range scopes {
+		if !middleware.ValidScope(s) {
+			return nil, &validation.ValidationError{
+				Field:   "scopes",
+				Message: fmt.Sprintf("scopes: %q is not a recognized scope", s),
+			}
+		}
+	}
+	return scopes, nil
+}
 
 // optionalExpiry is an expires_at request field that distinguishes "absent"
 // (Set=false, leave unchanged) from an explicit null (Set=true, Value=nil,
@@ -190,6 +220,11 @@ func CreateAPIKey(cfg APIKeyConfig) http.HandlerFunc {
 		if req.RateLimitTier == "" {
 			req.RateLimitTier = "standard"
 		}
+		scopes, verr := validateScopes(req.Scopes)
+		if verr != nil {
+			httputil.WriteErrorCtx(r.Context(), w, http.StatusBadRequest, httputil.INVALID_ARGUMENT, verr.Message)
+			return
+		}
 
 		raw := make([]byte, 32)
 		if _, err := rand.Read(raw); err != nil {
@@ -211,10 +246,10 @@ func CreateAPIKey(cfg APIKeyConfig) http.HandlerFunc {
 		var id string
 		var createdAt time.Time
 		err := cfg.DB.QueryRow(ctx,
-			`INSERT INTO api_keys (key_hash, key_prefix, label, network, rate_limit_tier, created_by, expires_at)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7)
+			`INSERT INTO api_keys (key_hash, key_prefix, label, network, rate_limit_tier, created_by, expires_at, scopes)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 			 RETURNING id, created_at`,
-			hash, prefix, req.Label, req.Network, req.RateLimitTier, createdBy, req.ExpiresAt.Value,
+			hash, prefix, req.Label, req.Network, req.RateLimitTier, createdBy, req.ExpiresAt.Value, scopes,
 		).Scan(&id, &createdAt)
 		if err != nil {
 			httputil.WriteErrorCtx(r.Context(), w, http.StatusInternalServerError, httputil.INTERNAL, "failed to create api key")
@@ -232,6 +267,7 @@ func CreateAPIKey(cfg APIKeyConfig) http.HandlerFunc {
 			CreatedBy:     createdBy,
 			CreatedAt:     ts,
 			ExpiresAt:     formatExpiry(req.ExpiresAt.Value),
+			Scopes:        scopes,
 		})
 	}
 }
@@ -288,7 +324,7 @@ func ListAPIKeys(cfg APIKeyConfig) http.HandlerFunc {
 		// has_more is known without a separate COUNT query.
 		rows, err := cfg.DB.Query(ctx,
 			`SELECT id, key_prefix, label, network, rate_limit_tier, created_by,
-			        last_used_at, request_count, revoked_at, created_at, expires_at
+			        last_used_at, request_count, revoked_at, created_at, expires_at, scopes
 			 FROM api_keys
 			 WHERE ($1::timestamptz IS NULL OR (created_at, id) < ($1::timestamptz, $2::uuid))
 			 ORDER BY created_at DESC, id DESC
@@ -312,7 +348,7 @@ func ListAPIKeys(cfg APIKeyConfig) http.HandlerFunc {
 			var createdAt time.Time
 			if err := rows.Scan(&k.ID, &k.KeyPrefix, &k.Label, &k.Network,
 				&k.RateLimitTier, &k.CreatedBy, &lastUsedAt, &k.RequestCount,
-				&revokedAt, &createdAt, &expiresAt); err != nil {
+				&revokedAt, &createdAt, &expiresAt, &k.Scopes); err != nil {
 				httputil.WriteErrorCtx(r.Context(), w, http.StatusInternalServerError, httputil.INTERNAL, "scan error")
 				return
 			}
@@ -381,9 +417,19 @@ func UpdateAPIKey(cfg APIKeyConfig) http.HandlerFunc {
 			writeBodyDecodeError(w, r, err)
 			return
 		}
-		if req.Label == nil && req.RateLimitTier == nil && !req.ExpiresAt.Set {
-			httputil.WriteErrorCtx(r.Context(), w, http.StatusBadRequest, httputil.INVALID_ARGUMENT, "at least one of label, rate_limit_tier or expires_at is required")
+		if req.Label == nil && req.RateLimitTier == nil && !req.ExpiresAt.Set && req.Scopes == nil {
+			httputil.WriteErrorCtx(r.Context(), w, http.StatusBadRequest, httputil.INVALID_ARGUMENT, "at least one of label, rate_limit_tier, expires_at or scopes is required")
 			return
+		}
+
+		var newScopes []string
+		if req.Scopes != nil {
+			validated, verr := validateScopes(*req.Scopes)
+			if verr != nil {
+				httputil.WriteErrorCtx(r.Context(), w, http.StatusBadRequest, httputil.INVALID_ARGUMENT, verr.Message)
+				return
+			}
+			newScopes = validated
 		}
 
 		ctx, cancel := context.WithTimeout(r.Context(), apiKeyQueryTimeout)
@@ -397,13 +443,15 @@ func UpdateAPIKey(cfg APIKeyConfig) http.HandlerFunc {
 			`UPDATE api_keys
 			 SET label           = COALESCE($2, label),
 			     rate_limit_tier = COALESCE($3, rate_limit_tier),
-			     expires_at      = CASE WHEN $4::boolean THEN $5::timestamptz ELSE expires_at END
+			     expires_at      = CASE WHEN $4::boolean THEN $5::timestamptz ELSE expires_at END,
+			     scopes          = CASE WHEN $6::boolean THEN $7::text[] ELSE scopes END
 			 WHERE id = $1 AND revoked_at IS NULL
 			 RETURNING id, key_prefix, label, network, rate_limit_tier,
-			           last_used_at, request_count, created_at, key_hash, expires_at`,
+			           last_used_at, request_count, created_at, key_hash, expires_at, scopes`,
 			id, req.Label, req.RateLimitTier, req.ExpiresAt.Set, req.ExpiresAt.Value,
+			req.Scopes != nil, newScopes,
 		).Scan(&k.ID, &k.KeyPrefix, &k.Label, &k.Network, &k.RateLimitTier,
-			&lastUsedAt, &k.RequestCount, &createdAt, &keyHash, &expiresAt)
+			&lastUsedAt, &k.RequestCount, &createdAt, &keyHash, &expiresAt, &k.Scopes)
 		if err == pgx.ErrNoRows {
 			httputil.WriteErrorCtx(r.Context(), w, http.StatusNotFound, httputil.NOT_FOUND, "api key not found")
 			return
@@ -419,9 +467,10 @@ func UpdateAPIKey(cfg APIKeyConfig) http.HandlerFunc {
 			cfg.InvalidateTier(keyHash)
 		}
 
-		// An expiry change must evict the cached auth entry: it was cached
-		// with a TTL derived from the old expires_at (issue #752).
-		if req.ExpiresAt.Set && cfg.Redis != nil {
+		// An expiry or scopes change must evict the cached auth entry: both
+		// are cached alongside id/network under the same key (issue #752,
+		// issue #1022), with a TTL derived from the old expires_at.
+		if (req.ExpiresAt.Set || req.Scopes != nil) && cfg.Redis != nil {
 			cfg.Redis.Del(r.Context(), fmt.Sprintf("apiauth:%s", keyHash))
 		}
 
@@ -464,12 +513,13 @@ func RotateAPIKey(cfg APIKeyConfig) http.HandlerFunc {
 
 		var oldLabel, oldNetwork, oldTier string
 		var oldCreatedBy *string
+		var oldScopes []string
 		err := cfg.DB.QueryRow(ctx,
-			`SELECT label, network, rate_limit_tier, created_by
+			`SELECT label, network, rate_limit_tier, created_by, scopes
 			 FROM api_keys
 			 WHERE id = $1 AND revoked_at IS NULL`,
 			id,
-		).Scan(&oldLabel, &oldNetwork, &oldTier, &oldCreatedBy)
+		).Scan(&oldLabel, &oldNetwork, &oldTier, &oldCreatedBy, &oldScopes)
 		if err == pgx.ErrNoRows {
 			httputil.WriteErrorCtx(r.Context(), w, http.StatusNotFound, httputil.NOT_FOUND, "active api key not found for rotation")
 			return
@@ -494,11 +544,11 @@ func RotateAPIKey(cfg APIKeyConfig) http.HandlerFunc {
 		var resp APIKeyResponse
 		var createdAt time.Time
 		err = cfg.DB.QueryRow(ctx,
-			`INSERT INTO api_keys (key_hash, key_prefix, label, network, rate_limit_tier, created_by, expires_at)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7)
-			 RETURNING id, key_prefix, label, network, rate_limit_tier, created_by, request_count, created_at`,
-			keyHash, keyPrefix, newLabel, oldNetwork, oldTier, oldCreatedBy, req.ExpiresAt.Value,
-		).Scan(&resp.ID, &resp.KeyPrefix, &resp.Label, &resp.Network, &resp.RateLimitTier, &resp.CreatedBy, &resp.RequestCount, &createdAt)
+			`INSERT INTO api_keys (key_hash, key_prefix, label, network, rate_limit_tier, created_by, expires_at, scopes)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			 RETURNING id, key_prefix, label, network, rate_limit_tier, created_by, request_count, created_at, scopes`,
+			keyHash, keyPrefix, newLabel, oldNetwork, oldTier, oldCreatedBy, req.ExpiresAt.Value, oldScopes,
+		).Scan(&resp.ID, &resp.KeyPrefix, &resp.Label, &resp.Network, &resp.RateLimitTier, &resp.CreatedBy, &resp.RequestCount, &createdAt, &resp.Scopes)
 		if err != nil {
 			httputil.WriteErrorCtx(r.Context(), w, http.StatusInternalServerError, httputil.INTERNAL, "failed to store rotated api key")
 			return
