@@ -31,6 +31,14 @@ Given a version `MAJOR.MINOR.PATCH`:
 
 ## [Unreleased]
 
+### Added
+
+- `getContractSpec`, `getTokenMetadata`, `getContractStorage`,
+  `getContractStorageHistory` (with an auto-paginating
+  `iterContractStorageHistory`), and `getContractEventSchema` — typed
+  directly from the generated OpenAPI models, with client-side `contractId`
+  format validation matching the server's rule (issue #1019).
+
 ### Fixed
 
 - `queryEvents({ eventType })` now filters results. The API ignored the

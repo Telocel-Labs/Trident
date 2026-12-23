@@ -12,6 +12,7 @@ import {
   sleep,
 } from "./retry.js";
 import type { RetryConfig } from "./retry.js";
+import type { components } from "./api-types.gen.js";
 
 export { TridentError, TridentApiError } from "./errors.js";
 export type { TridentErrorCode } from "./errors.js";
@@ -95,6 +96,43 @@ export interface RequestOptions {
 // ---------------------------------------------------------------------------
 // Domain types
 // ---------------------------------------------------------------------------
+
+// Issue #1019: same rule services/api/validation/validators.go#ValidateContractID
+// enforces server-side (regexp.MustCompile(`^C[A-Z2-7]{55}$`)) — kept in sync
+// manually, since there's no generated-model equivalent for a strkey pattern.
+const CONTRACT_ID_RE = /^C[A-Z2-7]{55}$/;
+
+/** Throws `TridentError` with code `INVALID_ARGUMENT` for a malformed contract id. */
+function validateContractId(contractId: string): void {
+  if (!CONTRACT_ID_RE.test(contractId)) {
+    throw new TridentError(
+      "INVALID_ARGUMENT",
+      `contractId must be a valid Stellar contract address (C… strkey, 56 characters), got ${JSON.stringify(contractId)}`,
+    );
+  }
+}
+
+// Passthrough schemas: the response shapes are already fully typed by the
+// generated OpenAPI models (api-types.gen.ts), so these only give fetchJSON
+// something to call .parse() on — they intentionally re-declare no fields,
+// per issue #1019's "no hand-written duplicates" requirement.
+function passthroughSchema<T>(): z.ZodType<T> {
+  return z.custom<T>(() => true);
+}
+
+type ContractSpecResponse = components["schemas"]["ContractSpecResponse"];
+type TokenMetadataResponse = components["schemas"]["TokenMetadataResponse"];
+type ContractStorageResponse = components["schemas"]["ContractStorageResponse"];
+type ContractStorageHistoryResponse = components["schemas"]["ContractStorageHistoryResponse"];
+type ContractEventSchemaResponse = components["schemas"]["ContractEventSchemaResponse"];
+
+export interface GetContractStorageHistoryParams {
+  /** Storage key to fetch history for, as returned by the storage/spec endpoints. */
+  key: string;
+  limit?: number;
+  /** Opaque pagination cursor from a previous response's next_cursor. */
+  cursor?: string;
+}
 
 export const EventTypeSchema = z.enum(["contract", "system", "diagnostic"]);
 export type EventType = z.infer<typeof EventTypeSchema>;
@@ -409,6 +447,100 @@ export class TridentClient {
     const url = `${this.config.apiUrl}/v1/events/${encodeURIComponent(params.id)}`;
     const apiEvent = await this.fetchJSON(url, ApiEventSchema, options?.retry, options?.timeoutMs);
     return apiEventToSorobanEvent(apiEvent);
+  }
+
+  /**
+   * Fetch a contract's parsed spec and detected standard interfaces.
+   *
+   * Throws `TridentError` with code `INVALID_ARGUMENT` for a malformed
+   * `contractId`, or `TridentApiError` with status 404 if the contract has
+   * not been indexed.
+   */
+  async getContractSpec(
+    contractId: string,
+    options?: RequestOptions,
+  ): Promise<ContractSpecResponse> {
+    validateContractId(contractId);
+    const url = `${this.apiUrl}/v1/contracts/${encodeURIComponent(contractId)}/spec`;
+    return this.fetchJSON(url, passthroughSchema<ContractSpecResponse>(), options?.retry, options?.timeoutMs);
+  }
+
+  /**
+   * Fetch SEP-41 token metadata for a contract. `is_token` is false (rather
+   * than a 404) for a contract that resolved but isn't a token.
+   */
+  async getTokenMetadata(
+    contractId: string,
+    options?: RequestOptions,
+  ): Promise<TokenMetadataResponse> {
+    validateContractId(contractId);
+    const url = `${this.apiUrl}/v1/contracts/${encodeURIComponent(contractId)}/metadata`;
+    return this.fetchJSON(url, passthroughSchema<TokenMetadataResponse>(), options?.retry, options?.timeoutMs);
+  }
+
+  /** Fetch the latest known value per storage key for a contract. */
+  async getContractStorage(
+    contractId: string,
+    options?: RequestOptions,
+  ): Promise<ContractStorageResponse> {
+    validateContractId(contractId);
+    const url = `${this.apiUrl}/v1/contracts/${encodeURIComponent(contractId)}/storage`;
+    return this.fetchJSON(url, passthroughSchema<ContractStorageResponse>(), options?.retry, options?.timeoutMs);
+  }
+
+  /**
+   * Fetch recorded changes for one storage key, oldest first, cursor-paginated.
+   * Pass the returned `next_cursor` back as `params.cursor` for the next page.
+   */
+  async getContractStorageHistory(
+    contractId: string,
+    params: GetContractStorageHistoryParams,
+    options?: RequestOptions,
+  ): Promise<ContractStorageHistoryResponse> {
+    validateContractId(contractId);
+    const qs = new URLSearchParams({ key: params.key });
+    if (params.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params.cursor) qs.set("cursor", params.cursor);
+    const url = `${this.apiUrl}/v1/contracts/${encodeURIComponent(contractId)}/storage/history?${qs.toString()}`;
+    return this.fetchJSON(url, passthroughSchema<ContractStorageHistoryResponse>(), options?.retry, options?.timeoutMs);
+  }
+
+  /**
+   * Auto-paginating async iterator over {@link getContractStorageHistory}.
+   * Stops when the server reports `has_more === false`. Fetches at most
+   * `options.maxPages` pages (default {@link DEFAULT_MAX_PAGES}); if that
+   * limit is reached while more results remain, throws `TridentError` with
+   * code `ITERATION_LIMIT`, matching {@link iterEvents}'s contract.
+   */
+  async *iterContractStorageHistory(
+    contractId: string,
+    params: GetContractStorageHistoryParams,
+    options?: IterEventsOptions,
+  ): AsyncIterable<ContractStorageHistoryResponse["values"][number]> {
+    const maxPages = options?.maxPages ?? 100;
+    let cursor = params.cursor;
+    for (let page = 0; ; page++) {
+      if (page >= maxPages) {
+        throw new TridentError(
+          "ITERATION_LIMIT",
+          `iterContractStorageHistory exceeded maxPages=${maxPages} while more results remained`,
+        );
+      }
+      const resp = await this.getContractStorageHistory(contractId, { ...params, cursor });
+      for (const v of resp.values) yield v;
+      if (!resp.has_more || !resp.next_cursor) return;
+      cursor = resp.next_cursor;
+    }
+  }
+
+  /** Fetch the observed event-name/field schema registry for a contract. */
+  async getContractEventSchema(
+    contractId: string,
+    options?: RequestOptions,
+  ): Promise<ContractEventSchemaResponse> {
+    validateContractId(contractId);
+    const url = `${this.apiUrl}/v1/contracts/${encodeURIComponent(contractId)}/events/schema`;
+    return this.fetchJSON(url, passthroughSchema<ContractEventSchemaResponse>(), options?.retry, options?.timeoutMs);
   }
 
   /**

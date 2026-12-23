@@ -7,5 +7,8 @@ export type { UseContractEventsParams, UseContractEventsResult } from "./useCont
 export { useSubscription } from "./useSubscription.js";
 export type { UseSubscriptionParams, UseSubscriptionResult } from "./useSubscription.js";
 
+export { useContractMetadata } from "./useContractMetadata.js";
+export type { UseContractMetadataResult } from "./useContractMetadata.js";
+
 // Re-export core types for convenience
 export type { SorobanEvent, QueryEventsParams, TridentClientConfig } from "@trident-indexer/sdk";

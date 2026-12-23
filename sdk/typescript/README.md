@@ -186,6 +186,79 @@ subscribeToContract(params: SubscribeToContractParams): Subscription
 
 ---
 
+## Contract information
+
+Every method below validates `contractId` client-side (the same `C…` 56-char
+strkey rule the API enforces) and throws `TridentError` with code
+`INVALID_ARGUMENT` before making a request if it's malformed. Responses are
+typed directly from the generated OpenAPI models — see [TypeScript
+Types](#typescript-types).
+
+### `client.getContractSpec(contractId)`
+
+Fetch a contract's parsed spec and detected standard interfaces.
+
+```typescript
+const spec = await client.getContractSpec("CABC...");
+console.log(spec.contract_type, spec.interfaces, spec.functions);
+```
+
+### `client.getTokenMetadata(contractId)`
+
+Fetch SEP-41 token metadata. `is_token` is `false` (not a 404) for a
+contract that resolved but isn't a token.
+
+```typescript
+const meta = await client.getTokenMetadata("CABC...");
+if (meta.is_token) {
+  console.log(meta.name, meta.symbol, meta.decimals);
+}
+```
+
+### `client.getContractStorage(contractId)`
+
+Fetch the latest known value per storage key.
+
+```typescript
+const storage = await client.getContractStorage("CABC...");
+for (const entry of storage.values) {
+  console.log(entry.key, entry.value, entry.ledger_sequence);
+}
+```
+
+### `client.getContractStorageHistory(contractId, params)`
+
+Fetch recorded changes for one storage key, oldest first, cursor-paginated.
+
+```typescript
+const page = await client.getContractStorageHistory("CABC...", { key: "balance" });
+console.log(page.values, page.has_more, page.next_cursor);
+```
+
+### `client.iterContractStorageHistory(contractId, params)`
+
+Auto-paginating async iterator over `getContractStorageHistory`, following
+every page until `has_more` is `false`:
+
+```typescript
+for await (const entry of client.iterContractStorageHistory("CABC...", { key: "balance" })) {
+  console.log(entry.value);
+}
+```
+
+### `client.getContractEventSchema(contractId)`
+
+Fetch the observed event-name/field schema registry for a contract.
+
+```typescript
+const schema = await client.getContractEventSchema("CABC...");
+for (const event of schema.events) {
+  console.log(event.event_name, event.fields);
+}
+```
+
+---
+
 ## Error Handling
 
 All methods throw `TridentError` on failure. Branch on `error.code` to handle specific cases:
