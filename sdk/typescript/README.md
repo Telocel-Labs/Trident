@@ -259,6 +259,57 @@ for (const event of schema.events) {
 
 ---
 
+## Quotas & Rate Limits
+
+Every REST response carries `X-RateLimit-Limit`, `X-RateLimit-Remaining`
+and `X-RateLimit-Reset` (Unix seconds). The SDK records the most recent
+values and can warn you proactively before you hit `429`:
+
+```typescript
+const client = new TridentClient({
+  apiUrl: "...",
+  apiKey: "...",
+  network: "mainnet",
+  rateLimitWarnThreshold: 10, // call onRateLimit once remaining <= 10
+  onRateLimit: (info, threshold) => {
+    console.warn(`only ${info.remaining} requests left (warned at <= ${threshold})`);
+  },
+});
+
+await client.queryEvents({});
+console.log(client.lastRateLimit); // { limit, remaining, reset } | null
+```
+
+On a `429`, the same values are attached to the thrown error:
+
+```typescript
+try {
+  await client.queryEvents({});
+} catch (err) {
+  if (err instanceof TridentApiError && err.status === 429) {
+    console.log(err.rateLimit?.reset);
+  }
+}
+```
+
+`getUsage(params?)` fetches the authenticated key's own rollup (defaults to
+the last 30 days):
+
+```typescript
+const usage = await client.getUsage({ from: "2024-01-01T00:00:00Z" });
+console.log(usage.total_requests, usage.total_errors, usage.days);
+```
+
+Requires a DB-backed API key; a legacy env-hash key gets `TridentApiError`
+with status `501` (no key id to key the rollup on).
+
+**Browser caveat:** these headers are not readable from browser JavaScript
+until issue #951 ships `Access-Control-Expose-Headers` on the API's CORS
+response — until then, `lastRateLimit`/`onRateLimit`/the `429` error's
+`rateLimit` field only populate in server-side (Node) usage of this SDK.
+
+---
+
 ## Error Handling
 
 All methods throw `TridentError` on failure. Branch on `error.code` to handle specific cases:

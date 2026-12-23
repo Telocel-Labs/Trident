@@ -37,6 +37,12 @@ export class TridentApiError extends Error {
   readonly field?: string;
   /** Number of attempts made before this error was thrown (>1 if retried). */
   attempts: number;
+  /**
+   * The `X-RateLimit-*` values from this response, when present (issue
+   * #1020) — most useful on a 429, to read the reset time without a second
+   * round trip, but set on any error response that carried the headers.
+   */
+  rateLimit?: { limit: number; remaining: number; reset: number };
 
   constructor(status: number, code: string, message: string, field?: string) {
     super(message);

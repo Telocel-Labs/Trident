@@ -83,6 +83,37 @@ export interface TridentClientConfig {
    * indefinitely. Defaults to {@link DEFAULT_TIMEOUT_MS}.
    */
   timeoutMs?: number | false;
+  /**
+   * Called after every REST response that carries `X-RateLimit-*` headers,
+   * whenever `remaining` is at or below `threshold` (issue #1020). Fires on
+   * both success and 429 responses — this is a proactive low-quota signal,
+   * not an error handler. Defaults to no threshold (never called).
+   */
+  onRateLimit?: (info: RateLimitInfo, threshold: number) => void;
+  /** Remaining-requests threshold for {@link onRateLimit}. Defaults to 0 (never fires) when `onRateLimit` is set without one — pass an explicit value to actually get proactive warnings. */
+  rateLimitWarnThreshold?: number;
+}
+
+/**
+ * The last seen `X-RateLimit-*` values from a REST response (issue #1020).
+ * `reset` is a Unix timestamp (seconds), matching the header's wire format.
+ */
+export interface RateLimitInfo {
+  limit: number;
+  remaining: number;
+  reset: number;
+}
+
+function parseRateLimitHeaders(headers: Headers): RateLimitInfo | null {
+  const limit = headers.get("x-ratelimit-limit");
+  const remaining = headers.get("x-ratelimit-remaining");
+  const reset = headers.get("x-ratelimit-reset");
+  if (limit === null || remaining === null || reset === null) return null;
+  const parsed = { limit: Number(limit), remaining: Number(remaining), reset: Number(reset) };
+  if (!Number.isFinite(parsed.limit) || !Number.isFinite(parsed.remaining) || !Number.isFinite(parsed.reset)) {
+    return null;
+  }
+  return parsed;
 }
 
 /** Per-call options accepted by {@link TridentClient.queryEvents} and {@link TridentClient.getEventById}. */
@@ -118,6 +149,15 @@ function validateContractId(contractId: string): void {
 // per issue #1019's "no hand-written duplicates" requirement.
 function passthroughSchema<T>(): z.ZodType<T> {
   return z.custom<T>(() => true);
+}
+
+type UsageResponse = components["schemas"]["UsageResponse"];
+
+export interface GetUsageParams {
+  /** Window start (RFC 3339); defaults to 30 days before `to`. */
+  from?: string;
+  /** Window end (RFC 3339); defaults to now. */
+  to?: string;
 }
 
 type ContractSpecResponse = components["schemas"]["ContractSpecResponse"];
@@ -244,6 +284,13 @@ export class TridentClient {
   private readonly transport: "rest" | "graphql";
   private graphqlTransport?: any; // Lazy-loaded GraphQL transport
 
+  /**
+   * The last seen `X-RateLimit-*` values from any REST response (issue
+   * #1020), or `null` before the first response. Not browser-readable
+   * until #951 ships `Access-Control-Expose-Headers` — see the SDK README.
+   */
+  lastRateLimit: RateLimitInfo | null = null;
+
   constructor(config: TridentClientConfig) {
     this.config = config;
     this.apiUrl = resolveApiUrl(config.apiUrl);
@@ -319,6 +366,19 @@ export class TridentClient {
         if (timer !== undefined) clearTimeout(timer);
       }
 
+      // Capture X-RateLimit-* on every response, success or error (issue
+      // #1020) — res.headers is always present on a real fetch Response;
+      // only the test suite's hand-rolled mock objects may omit it.
+      const rateLimit =
+        typeof res.headers?.get === "function" ? parseRateLimitHeaders(res.headers) : null;
+      if (rateLimit) {
+        this.lastRateLimit = rateLimit;
+        const threshold = this.config.rateLimitWarnThreshold ?? 0;
+        if (this.config.onRateLimit && rateLimit.remaining <= threshold) {
+          this.config.onRateLimit(rateLimit, threshold);
+        }
+      }
+
       if (!res.ok) {
         if (retryCfg && isRetryableStatus(res.status) && attempt < maxAttempts) {
           const retryAfterMs = parseRetryAfterMs(res.headers?.get?.("retry-after"));
@@ -332,6 +392,7 @@ export class TridentClient {
         const body = await res.text().catch(() => "");
         const apiError = parseApiError(res.status, body);
         apiError.attempts = attempt;
+        if (rateLimit) apiError.rateLimit = rateLimit;
         throw apiError;
       }
 
@@ -447,6 +508,24 @@ export class TridentClient {
     const url = `${this.config.apiUrl}/v1/events/${encodeURIComponent(params.id)}`;
     const apiEvent = await this.fetchJSON(url, ApiEventSchema, options?.retry, options?.timeoutMs);
     return apiEventToSorobanEvent(apiEvent);
+  }
+
+  /**
+   * Fetch the authenticated key's own usage rollup for an optional
+   * `[from, to)` window (issue #1020); defaults to the last 30 days.
+   * Requires a DB-backed API key — a legacy env-hash key gets
+   * `TridentApiError` with status 501.
+   */
+  async getUsage(
+    params?: GetUsageParams,
+    options?: RequestOptions,
+  ): Promise<UsageResponse> {
+    const qs = new URLSearchParams();
+    if (params?.from) qs.set("from", params.from);
+    if (params?.to) qs.set("to", params.to);
+    const query = qs.toString();
+    const url = `${this.apiUrl}/v1/usage${query ? `?${query}` : ""}`;
+    return this.fetchJSON(url, passthroughSchema<UsageResponse>(), options?.retry, options?.timeoutMs);
   }
 
   /**

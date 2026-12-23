@@ -52,7 +52,7 @@ or loses endpoint coverage, update the relevant row here in the same PR.
 | `PATCH /v1/api-keys/{id}` | | | | | |
 | `DELETE /v1/api-keys/{id}` | | | | | |
 | `POST /v1/api-keys/{id}/rotate` | | | | | |
-| `GET /v1/usage` | | | | | |
+| `GET /v1/usage` | Yes | wraps TS | | | |
 | `GET /v1/admin/db` | | | | | |
 | `GET /v1/admin/keys/{id}/usage` | | | | | |
 | `GET /v1/admin/keys/{id}/usage-rollup` | | | | | |
