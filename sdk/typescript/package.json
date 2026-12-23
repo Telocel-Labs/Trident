@@ -33,7 +33,16 @@
     "ws": "^8.21.0",
     "zod": "^3.22.4"
   },
+  "peerDependencies": {
+    "@stellar/stellar-sdk": ">=12.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@stellar/stellar-sdk": {
+      "optional": true
+    }
+  },
   "devDependencies": {
+    "@stellar/stellar-sdk": "^17.5.0",
     "@types/node": "^20.11.0",
     "@types/ws": "^8.18.1",
     "msw": "^2.14.6",

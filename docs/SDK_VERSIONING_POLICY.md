@@ -44,7 +44,7 @@ or loses endpoint coverage, update the relevant row here in the same PR.
 | `GET /v1/contracts/{id}/metadata` | Yes | wraps TS | | | |
 | `GET /v1/contracts/{id}/storage` | Yes | wraps TS | | | |
 | `GET /v1/contracts/{id}/storage/history` | Yes | wraps TS | | | |
-| `POST /v1/contracts/{id}/call` | | | | | |
+| `POST /v1/contracts/{id}/call` | Yes | wraps TS | | | |
 | `GET /v1/stats/indexer` | | | | Yes | Yes |
 | `GET /v1/stats/contracts` | | | | Yes | |
 | `POST /v1/api-keys` | | | | | |

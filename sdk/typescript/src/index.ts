@@ -28,6 +28,8 @@ export {
   verifySignature,
   WebhookVerificationError,
 } from "./webhook.js";
+export { scv } from "./scv.js";
+export type { LargeIntInput } from "./scv.js";
 
 // ---------------------------------------------------------------------------
 // Config
@@ -152,6 +154,12 @@ function passthroughSchema<T>(): z.ZodType<T> {
 }
 
 type UsageResponse = components["schemas"]["UsageResponse"];
+type ContractCallResponse = components["schemas"]["ContractCallResponse"];
+
+// Issue #1021: callContract's 32-arg cap mirrors
+// services/api/handlers/contract_call.go's contractCallMaxArgs exactly —
+// the server enforces the same limit, so this just fails fast client-side.
+const CONTRACT_CALL_MAX_ARGS = 32;
 
 export interface GetUsageParams {
   /** Window start (RFC 3339); defaults to 30 days before `to`. */
@@ -404,6 +412,63 @@ export class TridentClient {
     }
   }
 
+  /**
+   * POST helper for the one write-shaped-but-read-only REST call this SDK
+   * makes (callContract's simulateTransaction proxy). No retry loop:
+   * simulation isn't necessarily idempotent-safe to blindly retry on every
+   * transient failure the way a GET is, so a caller that wants retries
+   * wraps the call itself.
+   */
+  private async postJSON<T>(
+    url: string,
+    body: unknown,
+    schema: z.ZodType<T>,
+    timeoutOverride?: number | false,
+  ): Promise<T> {
+    const timeoutMs = resolveTimeoutMs(timeoutOverride, this.config.timeoutMs);
+    const controller = timeoutMs === false ? undefined : new AbortController();
+    const timer =
+      controller === undefined ? undefined : setTimeout(() => controller.abort(), timeoutMs as number);
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: "POST",
+        headers: this.headers,
+        body: JSON.stringify(body),
+        signal: controller?.signal,
+      });
+    } catch (cause) {
+      const timedOut = controller?.signal.aborted === true;
+      throw timedOut
+        ? new TridentError("TIMEOUT", `Request timed out after ${timeoutMs}ms`, cause)
+        : new TridentError("INTERNAL", "Network request failed", cause);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+
+    const rateLimit =
+      typeof res.headers?.get === "function" ? parseRateLimitHeaders(res.headers) : null;
+    if (rateLimit) {
+      this.lastRateLimit = rateLimit;
+      const threshold = this.config.rateLimitWarnThreshold ?? 0;
+      if (this.config.onRateLimit && rateLimit.remaining <= threshold) {
+        this.config.onRateLimit(rateLimit, threshold);
+      }
+    }
+
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      const apiError = parseApiError(res.status, text);
+      if (rateLimit) apiError.rateLimit = rateLimit;
+      throw apiError;
+    }
+
+    const json: unknown = await res.json().catch((cause: unknown) => {
+      throw new TridentError("INTERNAL", "Failed to parse response JSON", cause);
+    });
+    return schema.parse(json);
+  }
+
   private async getGraphQLTransport() {
     if (this.graphqlTransport) {
       return this.graphqlTransport;
@@ -526,6 +591,46 @@ export class TridentClient {
     const query = qs.toString();
     const url = `${this.apiUrl}/v1/usage${query ? `?${query}` : ""}`;
     return this.fetchJSON(url, passthroughSchema<UsageResponse>(), options?.retry, options?.timeoutMs);
+  }
+
+  /**
+   * Invoke a contract function read-only, via Soroban RPC's
+   * simulateTransaction (issue #1021) — never submits to the network.
+   *
+   * `args` are base64-encoded XDR ScVal strings; build them with the `scv`
+   * helpers (`scv.u32`, `scv.address`, …), which each return a `Promise<string>`
+   * since they lazily load the optional `@stellar/stellar-sdk` peer
+   * dependency — `await Promise.all(args.map(...))` before calling this.
+   *
+   * `success: false` in the response (still HTTP 200) means the simulation
+   * itself reported a failure (e.g. a contract trap) — it is returned as
+   * data, not thrown, so callers can inspect `result.error` without a
+   * try/catch; only an HTTP-level failure (4xx/5xx) throws `TridentApiError`.
+   */
+  async callContract(
+    contractId: string,
+    fn: string,
+    args: string[] = [],
+    options?: RequestOptions,
+  ): Promise<ContractCallResponse> {
+    validateContractId(contractId);
+    const trimmedFn = fn.trim();
+    if (trimmedFn === "") {
+      throw new TridentError("INVALID_ARGUMENT", "fn must be a non-empty function name");
+    }
+    if (args.length > CONTRACT_CALL_MAX_ARGS) {
+      throw new TridentError(
+        "INVALID_ARGUMENT",
+        `maximum ${CONTRACT_CALL_MAX_ARGS} args per call, got ${args.length}`,
+      );
+    }
+    const url = `${this.apiUrl}/v1/contracts/${encodeURIComponent(contractId)}/call`;
+    return this.postJSON(
+      url,
+      { function: trimmedFn, args },
+      passthroughSchema<ContractCallResponse>(),
+      options?.timeoutMs,
+    );
   }
 
   /**

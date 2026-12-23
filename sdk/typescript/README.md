@@ -310,6 +310,42 @@ response — until then, `lastRateLimit`/`onRateLimit`/the `429` error's
 
 ---
 
+## Calling Contracts Read-Only
+
+`callContract` invokes a contract function through Soroban RPC's
+`simulateTransaction` without ever submitting to the network — useful for
+reading state without running your own RPC. Requires the optional peer
+dependency `@stellar/stellar-sdk` (`npm install @stellar/stellar-sdk`) for
+the `scv` argument helpers; `callContract` itself needs no extra install
+if you already have base64 XDR args.
+
+```typescript
+import { scv } from "@trident-indexer/sdk";
+
+const result = await client.callContract("CABC...", "balance", [
+  await scv.address("GABC..."),
+]);
+
+if (result.success) {
+  console.log(result.result); // decoded return value
+} else {
+  console.log(result.error); // simulation failure, e.g. a contract trap
+}
+```
+
+`scv` helpers (each returns `Promise<string>`, a base64-encoded XDR
+`ScVal`): `u32(n)`, `i128(bigint | number | string)`, `address(strkey)`,
+`symbol(s)`, `string(s)`, `bytes(Uint8Array)`, `vec(items: string[])`,
+`map(entries: [string, string][])`. `vec`/`map` take other `scv.*` results
+as their items/entries.
+
+`callContract` validates `contractId` (same rule as the [Contract
+information](#contract-information) methods), a non-empty `fn`, and a
+32-argument cap, raising `TridentError` with code `INVALID_ARGUMENT`
+before making a request.
+
+---
+
 ## Error Handling
 
 All methods throw `TridentError` on failure. Branch on `error.code` to handle specific cases:

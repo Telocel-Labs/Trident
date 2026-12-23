@@ -44,6 +44,11 @@ Given a version `MAJOR.MINOR.PATCH`:
   callbacks, and a `rateLimit` field on `TridentApiError` for 429 responses
   (issue #1020). Browser code can't read these headers until #951 ships
   `Access-Control-Expose-Headers` — see the README.
+- `callContract(contractId, fn, args)` — a read-only contract invocation via
+  Soroban RPC's simulateTransaction proxy, and `scv.*` argument-encoding
+  helpers (`u32`, `i128`, `address`, `symbol`, `string`, `bytes`, `vec`,
+  `map`) built on the official `@stellar/stellar-sdk`, added as an optional
+  peer dependency (issue #1021).
 
 ### Fixed
 
