@@ -1,18 +1,55 @@
 ---
 import Base from '../../layouts/Base.astro';
 import ExternalLink from '../../components/ExternalLink.astro';
-import { listEvents } from '../../lib/api';
-import { INLINE_COPY } from '../../lib/errors';
-import { truncate, relativeTime } from '../../lib/format';
+import StatePanel from '../../components/StatePanel.astro';
+import { ApiError, getEvent, listEvents } from '../../lib/api';
+import {
+  ErrorType,
+  INLINE_COPY,
+  classifyUpstream,
+  getErrorState,
+  setErrorResponse,
+  type ErrorState,
+} from '../../lib/errors';
+import { eventPath } from '../../lib/event-url';
+import { truncate, relativeTime, stellarExpertBase } from '../../lib/format';
+import { classifyQuery, SEARCH_PLACEHOLDER } from '../../lib/search';
 import type { Network } from '../../lib/types';
 
 const rawNetwork = Astro.url.searchParams.get('network');
 const network: Network = rawNetwork === 'mainnet' ? 'mainnet' : 'testnet';
 
-// No-JS search redirect: ?q=C...
-const searchQuery = Astro.url.searchParams.get('q')?.trim();
+// Search: works without JS via ?q=. Contracts and resolvable events redirect;
+// a tx hash and failures render a panel; unrecognised input renders an inline
+// error under the search box (no navigation).
+const rawQuery = Astro.url.searchParams.get('q');
+const searchQuery = rawQuery?.trim() ?? '';
+let searchError: string | null = null;
+let searchPanel: ErrorState | null = null;
+const panelContext = { searchUrl: `/explorer?network=${network}` };
+
 if (searchQuery) {
-  return Astro.redirect(`/contract/${encodeURIComponent(searchQuery)}?network=${network}`);
+  const q = classifyQuery(searchQuery);
+  if (q.kind === 'contract') {
+    return Astro.redirect(`/contract/${encodeURIComponent(q.value)}?network=${network}`);
+  } else if (q.kind === 'event') {
+    try {
+      const ev = await getEvent(q.value, network);
+      return Astro.redirect(eventPath(ev.contract_id, q.value, network), 302);
+    } catch (err) {
+      const apiError = err instanceof ApiError ? err : undefined;
+      const { type, pageStatus } = classifyUpstream(apiError?.status, 'event');
+      searchPanel = getErrorState(type, { ...panelContext, statusCode: apiError?.status });
+      setErrorResponse(Astro.response, pageStatus, apiError?.retryAfter);
+    }
+  } else if (q.kind === 'tx') {
+    searchPanel = getErrorState(ErrorType.TX_LOOKUP_UNAVAILABLE, {
+      ...panelContext,
+      txUrl: `${stellarExpertBase(network)}/tx/${encodeURIComponent(q.value)}`,
+    });
+  } else {
+    searchError = q.error ?? 'Enter a contract address, transaction hash or event ID.';
+  }
 }
 
 let recentEvents: Awaited<ReturnType<typeof listEvents>>['events'] = [];
@@ -38,24 +75,41 @@ try {
     </p>
 
     <!-- Search form (works without JS via ?q= redirect) -->
-    <form method="get" class="flex gap-2 max-w-2xl mx-auto" id="search-form">
-      <input
-        type="text"
-        name="q"
-        id="contract-input"
-        placeholder="Soroban contract address (C...)"
-        class="flex-1 px-4 py-2.5 rounded-lg bg-gray-800 border border-gray-700 text-white placeholder-gray-500 focus:outline-none focus:border-indigo-500 font-mono text-sm"
-        autocomplete="off"
-        spellcheck="false"
-      />
-      <input type="hidden" name="network" value={network} />
-      <button
-        type="submit"
-        class="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-500 active:bg-indigo-700 rounded-lg text-white font-semibold text-sm transition-colors"
-      >
-        Explore
-      </button>
+    <form method="get" class="max-w-2xl mx-auto text-left" id="search-form" role="search">
+      <div class="flex gap-2">
+        <label for="contract-input" class="sr-only">Search by contract address, transaction hash or event ID</label>
+        <input
+          type="text"
+          name="q"
+          id="contract-input"
+          value={searchQuery}
+          placeholder={SEARCH_PLACEHOLDER}
+          class="flex-1 min-w-0 px-4 py-2.5 rounded-lg bg-gray-800 border border-gray-700 text-white placeholder-gray-500 focus:outline-none focus:border-indigo-500 aria-[invalid=true]:border-red-500 font-mono text-sm"
+          autocomplete="off"
+          spellcheck="false"
+          aria-invalid={searchError ? 'true' : undefined}
+          aria-describedby={searchError ? 'search-error' : undefined}
+        />
+        <input type="hidden" name="network" value={network} />
+        <button
+          type="submit"
+          class="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-500 active:bg-indigo-700 rounded-lg text-white font-semibold text-sm transition-colors"
+        >
+          Explore
+        </button>
+      </div>
+      <p id="search-error" role="alert" class="mt-2 text-sm text-red-400" hidden={!searchError}>
+        {searchError}
+      </p>
     </form>
+
+    {
+      searchPanel && (
+        <div class="max-w-2xl mx-auto mt-6 text-left">
+          <StatePanel {...searchPanel} />
+        </div>
+      )
+    }
 
     <!-- Network toggle -->
     <div class="mt-4 flex justify-center gap-2 text-sm" role="group" aria-label="Network selector">
@@ -144,19 +198,47 @@ try {
 <script>
   import '../../lib/ticker';
   import { pollWhileVisible } from '../../lib/poll';
+  import { classifyQuery } from '../../lib/search';
 
-  // Enhance search form: navigate to path-based URL
+  // Enhance search form: classify on the client so bad input shows an inline
+  // error without navigating, and contracts go straight to their page.
   const form = document.getElementById('search-form') as HTMLFormElement | null;
   const input = document.getElementById('contract-input') as HTMLInputElement | null;
+  const errorEl = document.getElementById('search-error');
+
+  function setError(message: string | null) {
+    if (!input || !errorEl) return;
+    if (message) {
+      errorEl.textContent = message;
+      errorEl.hidden = false;
+      input.setAttribute('aria-invalid', 'true');
+      input.setAttribute('aria-describedby', 'search-error');
+    } else {
+      errorEl.textContent = '';
+      errorEl.hidden = true;
+      input.removeAttribute('aria-invalid');
+      input.removeAttribute('aria-describedby');
+    }
+  }
+
   if (form && input) {
+    input.addEventListener('input', () => setError(null));
     form.addEventListener('submit', (e) => {
-      const val = input.value.trim();
-      if (!val) return;
-      e.preventDefault();
+      const q = classifyQuery(input.value);
       const network =
         (form.querySelector('input[name="network"]') as HTMLInputElement | null)?.value ??
         'testnet';
-      window.location.href = `/contract/${encodeURIComponent(val)}?network=${network}`;
+      if (q.kind === 'invalid') {
+        e.preventDefault();
+        setError(q.error ?? null);
+        input.focus();
+        return;
+      }
+      e.preventDefault();
+      window.location.href =
+        q.kind === 'contract'
+          ? `/contract/${encodeURIComponent(q.value)}?network=${network}`
+          : `/explorer?q=${encodeURIComponent(q.value)}&network=${network}`;
     });
   }
 

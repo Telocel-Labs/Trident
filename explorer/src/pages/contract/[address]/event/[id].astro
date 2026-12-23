@@ -2,7 +2,7 @@
 import Base from '../../../../layouts/Base.astro';
 import ExternalLink from '../../../../components/ExternalLink.astro';
 import StatePanel from '../../../../components/StatePanel.astro';
-import { ApiError, getEvent } from '../../../../lib/api';
+import { ApiError, getEvent, listEvents } from '../../../../lib/api';
 import { isValidContractId } from '../../../../lib/contracts';
 import {
   ErrorType,
@@ -12,7 +12,11 @@ import {
   type ErrorState,
 } from '../../../../lib/errors';
 import { eventPath, eventRedirectTarget } from '../../../../lib/event-url';
-import { truncate, stellarExpertBase, tryFormatJson } from '../../../../lib/format';
+import { truncate, stellarExpertBase } from '../../../../lib/format';
+import { formatEventValue, VIEW_MODE_KEY } from '../../../../lib/event-format';
+import { findAdjacentEvents } from '../../../../lib/adjacent-events';
+import type { Adjacent, AdjacentEvent, Neighbour } from '../../../../lib/adjacent-events';
+import CopyButton from '../../../../components/CopyButton.astro';
 import type { Network } from '../../../../lib/types';
 
 const { address, id } = Astro.params as { address: string; id: string };
@@ -47,6 +51,21 @@ if (event) {
   if (target) return Astro.redirect(target, 302);
 }
 
+// Previous/next event of this contract. Never blocks the page on failure and is
+// capped at 2.5s so a slow list query cannot hold up the event itself.
+let adjacent: Adjacent | null = null;
+if (event) {
+  const current = event;
+  adjacent = await Promise.race([
+    findAdjacentEvents(current, (p) => listEvents({ ...p, contractId: current.contract_id, network })),
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
+  ]);
+}
+const dataDecoded = event ? formatEventValue(event.data, 'decoded') : '';
+const dataSame = event ? dataDecoded === event.data : true;
+const neighbourLabel = (e: AdjacentEvent) =>
+  `${e.topics[0] ?? e.event_type} at ledger ${e.ledger_sequence}`;
+
 const canonicalUrl = event ? new URL(eventPath(event.contract_id, id, network), Astro.url).href : undefined;
 
 const ogTitle = event
@@ -64,6 +83,13 @@ const ogDescription = event
   ogDescription={ogDescription}
   canonical={canonicalUrl}
 >
+  <!-- In <head> so a saved "raw" choice is applied before anything paints. -->
+  <script slot="head" is:inline define:vars={{ key: VIEW_MODE_KEY }}>
+    try {
+      if (localStorage.getItem(key) === 'raw') document.documentElement.dataset.eventView = 'raw';
+    } catch (_) {}
+  </script>
+
   <!-- Breadcrumb -->
   <nav class="text-xs text-gray-500 mb-6 flex items-center gap-1.5 flex-wrap" aria-label="Breadcrumb">
     <a href={`/?network=${network}`} class="hover:text-white">Home</a>
@@ -107,6 +133,8 @@ const ogDescription = event
 
         <button
           id="share-btn"
+          type="button"
+          hidden
           class="px-4 py-2 rounded bg-gray-800 hover:bg-gray-700 text-sm text-gray-300 hover:text-white transition-colors shrink-0"
         >
           Share ↗
@@ -138,6 +166,15 @@ const ogDescription = event
         ))}
       </div>
 
+      <!-- Decoded / Raw toggle (revealed by script; the page defaults to decoded without JS) -->
+      <div class="flex items-center gap-3 flex-wrap">
+        <div id="view-toggle" hidden role="group" aria-label="Value display" class="inline-flex rounded border border-gray-700 overflow-hidden text-xs">
+          <button type="button" data-view="decoded" aria-pressed="true" class="min-h-8 px-3 text-gray-300 hover:bg-gray-800 aria-pressed:bg-indigo-600 aria-pressed:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-400">Decoded</button>
+          <button type="button" data-view="raw" aria-pressed="false" class="min-h-8 px-3 border-l border-gray-700 text-gray-300 hover:bg-gray-800 aria-pressed:bg-indigo-600 aria-pressed:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-400">Raw</button>
+        </div>
+        <span class="text-xs text-gray-400">Decoded pretty-prints JSON; Raw is the stored value.</span>
+      </div>
+
       <!-- Topics -->
       <div>
         <h2 class="text-sm font-semibold text-gray-400 uppercase tracking-widest mb-3">Topics</h2>
@@ -145,30 +182,133 @@ const ogDescription = event
           {event.topics.length === 0 ? (
             <div class="px-4 py-3 text-sm text-gray-500">No topics.</div>
           ) : (
-            event.topics.map((topic, i) => (
-              <div class="flex gap-4 px-4 py-3 text-sm">
-                <span class="text-gray-400 w-28 shrink-0">topic_{i}</span>
-                <span class="font-mono text-gray-200 break-all">{topic}</span>
-              </div>
-            ))
+            event.topics.map((topic, i) => {
+              const decoded = formatEventValue(topic, 'decoded');
+              const same = decoded === topic;
+              const cls = 'font-mono text-xs text-gray-200 min-w-0 flex-1 overflow-x-auto';
+              return (
+                <div class="flex gap-4 px-4 py-3 text-sm items-start">
+                  <span class="text-gray-400 w-28 shrink-0">topic_{i}</span>
+                  <div id={`topic-${i}`} class="min-w-0 flex-1">
+                    {same ? (
+                      <span class={`${cls} block whitespace-pre-wrap [overflow-wrap:anywhere]`}>{topic}</span>
+                    ) : (
+                      <>
+                        <pre data-view-variant="decoded" class={`${cls} block whitespace-pre`}>{decoded}</pre>
+                        <span data-view-variant="raw" class={`${cls} block whitespace-pre-wrap [overflow-wrap:anywhere]`}>{topic}</span>
+                      </>
+                    )}
+                  </div>
+                  <CopyButton subject={`topic ${i}`} source={`topic-${i}`} />
+                </div>
+              );
+            })
           )}
         </div>
       </div>
 
       <!-- Data -->
       <div>
-        <h2 class="text-sm font-semibold text-gray-400 uppercase tracking-widest mb-3">Data</h2>
-        <pre class="rounded-lg border border-gray-800 bg-gray-900 px-4 py-3 text-xs font-mono text-gray-200 overflow-x-auto whitespace-pre-wrap break-all">
-{event.data ? tryFormatJson(event.data) : '(empty)'}
-        </pre>
+        <div class="flex items-center justify-between gap-3 mb-3">
+          <h2 class="text-sm font-semibold text-gray-400 uppercase tracking-widest">Data</h2>
+          {event.data && <CopyButton subject="data" source="event-data" />}
+        </div>
+        <div id="event-data">
+          {event.data ? (
+            <>
+              <pre {...(dataSame ? {} : { 'data-view-variant': 'decoded' })} role="region" aria-label={dataSame ? 'Event data' : 'Event data, decoded'} tabindex="0" class="rounded-lg border border-gray-800 bg-gray-900 px-4 py-3 text-xs font-mono text-gray-200 overflow-auto max-h-96 whitespace-pre focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400">{dataDecoded}</pre>
+              {!dataSame && (
+                <pre data-view-variant="raw" role="region" aria-label="Event data, raw" tabindex="0" class="rounded-lg border border-gray-800 bg-gray-900 px-4 py-3 text-xs font-mono text-gray-200 overflow-auto max-h-96 whitespace-pre-wrap [overflow-wrap:anywhere] focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400">{event.data}</pre>
+              )}
+            </>
+          ) : (
+            <p class="rounded-lg border border-gray-800 bg-gray-900 px-4 py-3 text-xs font-mono text-gray-400">(empty)</p>
+          )}
+        </div>
       </div>
+
+      <!-- Previous / next event of this contract -->
+      {adjacent && (adjacent.prev.state !== 'unknown' || adjacent.next.state !== 'unknown') && (
+        <nav aria-label="Event navigation" class="flex items-center justify-between gap-4 border-t border-gray-800 pt-4 text-sm">
+          {(['prev', 'next'] as const).map((side) => {
+            const n: Neighbour = adjacent[side];
+            const isPrev = side === 'prev';
+            const text = isPrev ? 'Previous event' : 'Next event';
+            if (n.state === 'unknown') return <span />;
+            if (n.state === 'none') {
+              return (
+                <span aria-disabled="true" class="text-gray-600">
+                  {isPrev ? 'No earlier events' : 'No later events'}
+                </span>
+              );
+            }
+            return (
+              <a
+                href={eventPath(n.event.contract_id, n.event.id, network)}
+                rel={isPrev ? 'prev' : 'next'}
+                aria-label={`${text}: ${neighbourLabel(n.event)}`}
+                class="px-3 py-2 rounded bg-gray-800 hover:bg-gray-700 text-gray-200 hover:text-white transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
+              >
+                {isPrev && <span aria-hidden="true">← </span>}{text}{!isPrev && <span aria-hidden="true"> →</span>}
+              </a>
+            );
+          })}
+        </nav>
+      )}
+
+      <div id="copy-status" role="status" aria-live="polite" class="sr-only"></div>
     </div>
   ) : null}
 </Base>
 
+<style is:global>
+  html:not([data-event-view='raw']) [data-view-variant='raw'] { display: none; }
+  html[data-event-view='raw'] [data-view-variant='decoded'] { display: none; }
+</style>
+
+<script>
+  import { initCopyButtons } from '../../../../lib/copy';
+  import { readViewMode, writeViewMode } from '../../../../lib/event-format';
+  import type { ViewMode } from '../../../../lib/event-format';
+
+  const root = document.documentElement;
+  const setMode = (mode: ViewMode) => {
+    root.dataset.eventView = mode;
+    document.querySelectorAll<HTMLButtonElement>('#view-toggle [data-view]').forEach((b) => {
+      b.setAttribute('aria-pressed', String(b.dataset.view === mode));
+    });
+  };
+  const toggle = document.getElementById('view-toggle');
+  if (toggle) {
+    toggle.hidden = false;
+    setMode(readViewMode());
+    toggle.addEventListener('click', (e) => {
+      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-view]');
+      if (!btn) return;
+      const mode: ViewMode = btn.dataset.view === 'raw' ? 'raw' : 'decoded';
+      setMode(mode);
+      writeViewMode(mode);
+    });
+  }
+
+  // Copy what is currently shown: the variant matching the active mode.
+  initCopyButtons({
+    statusId: 'copy-status',
+    resolveText: (btn) => {
+      const src = btn.dataset.copySource ? document.getElementById(btn.dataset.copySource) : null;
+      if (!src) return null;
+      const mode = root.dataset.eventView === 'raw' ? 'raw' : 'decoded';
+      const variant =
+        src.querySelector(`[data-view-variant='${mode}']`) ?? src.querySelector('[data-view-variant]');
+      return (variant ?? src).textContent ?? '';
+    },
+  });
+</script>
+
 <script>
   const shareBtn = document.getElementById('share-btn') as HTMLButtonElement | null;
   if (shareBtn) {
+    shareBtn.hidden = false; // needs JS; stays hidden otherwise
     shareBtn.addEventListener('click', async () => {
       try {
         await navigator.clipboard.writeText(window.location.href);

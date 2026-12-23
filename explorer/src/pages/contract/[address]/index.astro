@@ -5,6 +5,8 @@ import StatePanel from '../../../components/StatePanel.astro';
 import { isValidContractId } from '../../../lib/contracts';
 import { listEvents, getIndexerStats, ApiError } from '../../../lib/api';
 import { probeContractOnChain } from '../../../lib/soroban';
+import { eventLinkLabel, ROW_CLASS, BADGE_LINK_CLASS } from '../../../lib/event-row';
+import { eventPath } from '../../../lib/event-url';
 import { truncate, relativeTime, stellarExpertBase, tryFormatJson } from '../../../lib/format';
 import {
   ErrorType,
@@ -263,10 +265,7 @@ function filterUrl(overrides: Record<string, string>): string {
           </thead>
           <tbody id="events-tbody" class="divide-y divide-gray-800">
             {events.map((e) => (
-              <tr
-                class="hover:bg-gray-900/60 cursor-pointer transition-colors"
-                data-href={`/contract/${address}/event/${e.id}?network=${network}`}
-              >
+              <tr class={ROW_CLASS} data-href={eventPath(address, e.id, network)}>
                 <td class="px-4 py-3 text-gray-400 whitespace-nowrap text-xs" title={e.ledger_timestamp}>
                   {relativeTime(e.ledger_timestamp)}
                 </td>
@@ -279,9 +278,11 @@ function filterUrl(overrides: Record<string, string>): string {
                   </a>
                 </td>
                 <td class="px-4 py-3">
-                  <span class="px-2 py-0.5 rounded-full text-xs bg-indigo-900/50 text-indigo-300 font-medium">
-                    {e.topics[0] ?? e.event_type}
-                  </span>
+                  <a
+                    href={eventPath(address, e.id, network)}
+                    aria-label={eventLinkLabel(e.topics[0] ?? e.event_type, e.ledger_sequence)}
+                    class={BADGE_LINK_CLASS}
+                  >{e.topics[0] ?? e.event_type}</a>
                 </td>
                 <td class="px-4 py-3 font-mono text-gray-400 text-xs truncate max-w-[180px] hidden md:table-cell" title={e.topics[1]}>
                   {e.topics[1] ? truncate(e.topics[1], 12, 8) : '—'}
@@ -354,6 +355,9 @@ function filterUrl(overrides: Record<string, string>): string {
     });
   }
 
+  import { eventRowHtml } from '../../../lib/event-row';
+  import { relativeTime } from '../../../lib/format';
+
   // JS "Load more" — appends rows instead of navigating. Row click-to-navigate
   // for these appended rows is handled by the delegated listener in
   // lib/contract-sse (it matches any tr[data-href], not just ones present at
@@ -383,54 +387,10 @@ function filterUrl(overrides: Record<string, string>): string {
         const tbody = document.getElementById('events-tbody');
         if (tbody && data.events.length) {
           for (const ev of data.events) {
-            const tr = document.createElement('tr');
-            tr.className = 'hover:bg-gray-900/60 cursor-pointer transition-colors';
-            tr.dataset.href = `/contract/${encodeURIComponent(ev.contract_id)}/event/${encodeURIComponent(ev.id)}?network=${network}`;
-
-            const time = document.createElement('td');
-            time.className = 'px-4 py-3 text-gray-400 whitespace-nowrap text-xs';
-            time.textContent = new Date(ev.ledger_timestamp).toLocaleTimeString();
-            tr.append(time);
-
-            const seq = document.createElement('td');
-            seq.className = 'px-4 py-3 font-mono text-gray-300 text-xs';
-            seq.textContent = String(ev.ledger_sequence);
-            tr.append(seq);
-
-            const typeTd = document.createElement('td');
-            typeTd.className = 'px-4 py-3';
-            const badge = document.createElement('span');
-            badge.className = 'px-2 py-0.5 rounded-full text-xs bg-indigo-900/50 text-indigo-300 font-medium';
-            badge.textContent = ev.topics?.[0] ?? ev.event_type;
-            typeTd.append(badge);
-            tr.append(typeTd);
-
-            const topic1 = document.createElement('td');
-            topic1.className = 'px-4 py-3 font-mono text-gray-400 text-xs truncate max-w-[180px] hidden md:table-cell';
-            topic1.textContent = ev.topics?.[1] ? `${String(ev.topics[1]).slice(0, 20)}...` : '—';
-            tr.append(topic1);
-
-            const txTd = document.createElement('td');
-            txTd.className = 'px-4 py-3 hidden lg:table-cell';
-            const txLink = document.createElement('a');
-            txLink.href = `${network === 'mainnet' ? 'https://stellar.expert/explorer/public' : 'https://stellar.expert/explorer/testnet'}/tx/${encodeURIComponent(ev.transaction_hash)}`;
-            txLink.target = '_blank';
-            txLink.rel = 'noopener noreferrer';
-            txLink.className = 'font-mono text-xs text-gray-400 hover:text-indigo-300';
-            txLink.textContent = `${String(ev.transaction_hash).slice(0, 8)}...${String(ev.transaction_hash).slice(-6)}`;
-            txLink.insertAdjacentHTML(
+            tbody.insertAdjacentHTML(
               'beforeend',
-              ' <span aria-hidden="true">↗</span><span class="sr-only"> (opens in a new tab)</span>',
+              eventRowHtml(ev, network === 'mainnet' ? 'mainnet' : 'testnet', relativeTime(ev.ledger_timestamp)),
             );
-            txTd.append(txLink);
-            tr.append(txTd);
-
-            const dataTd = document.createElement('td');
-            dataTd.className = 'px-4 py-3 hidden xl:table-cell font-mono text-xs text-gray-500 max-w-[200px] truncate';
-            dataTd.textContent = ev.data ? String(ev.data).slice(0, 60) : '—';
-            tr.append(dataTd);
-
-            tbody.appendChild(tr);
           }
         }
 

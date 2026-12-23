@@ -1,0 +1,27 @@
+---
+/**
+ * Small copy button, progressive enhancement: rendered hidden and revealed by
+ * initCopyButtons() (lib/copy.ts), so it never shows as a dead control without
+ * JS. `subject` names what is copied ("topic 1", "data") for the accessible
+ * name; give `text` for a fixed value, or let the page resolve it.
+ */
+interface Props {
+  subject: string;
+  text?: string;
+  source?: string;
+}
+const { subject, text, source } = Astro.props;
+---
+
+<button
+  type="button"
+  hidden
+  data-copy-button
+  data-copy-subject={subject}
+  data-copy-text={text}
+  data-copy-source={source}
+  aria-label={`Copy ${subject}`}
+  class="shrink-0 min-h-7 px-2 rounded border border-gray-700 bg-gray-800 text-xs text-gray-300 hover:bg-gray-700 hover:text-white transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 data-[copy-state=copied]:text-green-300 data-[copy-state=failed]:text-red-300"
+>
+  <span data-copy-label>Copy</span>
+</button>

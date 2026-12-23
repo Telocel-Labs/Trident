@@ -11,6 +11,7 @@ export enum ErrorType {
   INVALID_EVENT_ID = 'invalid_event_id',
   NOT_FOUND = 'not_found',
   EVENT_NOT_FOUND = 'event_not_found',
+  TX_LOOKUP_UNAVAILABLE = 'tx_lookup_unavailable',
 
   // Empty lists
   NO_DATA = 'no_data',
@@ -48,6 +49,8 @@ export interface ErrorContext {
   /** The contract's event list, offered as a way back from an event page. */
   eventsUrl?: string;
   searchUrl?: string;
+  /** The transaction on Stellar Expert, for searches by transaction hash. */
+  txUrl?: string;
 }
 
 /** Copy for the short inline messages that are not a full panel. */
@@ -136,8 +139,23 @@ export function getErrorState(type: ErrorType, ctx: ErrorContext = {}): ErrorSta
       return panel(
         'not_found',
         'This event is not in the index',
-        "Trident could not find this event. It may have been indexed after this ID was collected, or it has rotated out of the index's retention window. Go back to the contract and check its recent events.",
+        ctx.eventsUrl
+          ? "Trident could not find this event. It may have been indexed after this ID was collected, or it has rotated out of the index's retention window. Go back to the contract and check its recent events."
+          : "Trident could not find this event. It may be on the other network, or it has rotated out of the index's retention window.",
         back,
+      );
+
+    case ErrorType.TX_LOOKUP_UNAVAILABLE:
+      return panel(
+        'info',
+        'Transaction lookup is not available yet',
+        'Trident cannot list events by transaction yet. View this transaction on Stellar Expert, then search the contract address shown there to see its events.',
+        [
+          ...(ctx.txUrl
+            ? [{ label: 'Open on Stellar Expert', href: ctx.txUrl, external: true }]
+            : []),
+          ...back,
+        ],
       );
 
     case ErrorType.NO_DATA:

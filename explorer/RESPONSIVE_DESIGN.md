@@ -37,6 +37,13 @@ Explorer is mobile-first and tested across all common viewport sizes.
 
 ## Key Responsive Elements
 
+### Site Header (`src/components/SiteHeader.astro`)
+✅ Shared by `Base.astro` and `Landing.astro`
+✅ < 640px: logo + 44x44 menu button; links open in a disclosure panel positioned under the bar (absolute, so no layout shift)
+✅ 640px+: links inline, each at least 44px tall
+✅ Opening animation is disabled under `prefers-reduced-motion`
+✅ No horizontal scroll at 320, 360 and 390px
+
 ### Home Page
 ✅ Search form: single input on mobile, row on sm+
 ✅ Network toggle: vertical stack, horizontal on sm+

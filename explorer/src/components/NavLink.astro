@@ -5,14 +5,18 @@ interface Props {
   href: string;
   /** Other path prefixes that belong to this link's section. */
   section?: string[];
+  class?: string;
 }
 
-const { href, section } = Astro.props;
+const { href, section, class: className } = Astro.props;
 ---
 
 <a
   href={href}
   aria-current={ariaCurrent(Astro.url.pathname, href, section)}
-  class="transition-colors hover:text-white aria-[current]:font-medium aria-[current]:text-white aria-[current]:underline aria-[current]:decoration-2 aria-[current]:underline-offset-8"
+  class:list={[
+    'transition-colors hover:text-white aria-[current]:font-medium aria-[current]:text-white aria-[current]:underline aria-[current]:decoration-2 aria-[current]:underline-offset-8',
+    className,
+  ]}
   ><slot /></a
 >

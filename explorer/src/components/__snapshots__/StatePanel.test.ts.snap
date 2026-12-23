@@ -197,6 +197,28 @@ exports[`StatePanel > renders timeout 1`] = `
 </div>"
 `;
 
+exports[`StatePanel > renders tx_lookup_unavailable 1`] = `
+"<div class="rounded-xl border border-gray-800 bg-gray-900/60 px-6 py-12 text-center" role="status" data-state="info">
+<div class="text-indigo-300">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" class="w-9 h-9 mx-auto" aria-hidden="true">
+<path stroke-linecap="round" stroke-linejoin="round" d="M12 11v5m0-9h.01M12 21a9 9 0 110-18 9 9 0 010 18z" />
+</svg>
+</div>
+<h2 class="text-base font-semibold text-white mt-4">Transaction lookup is not available yet</h2>
+<p class="text-sm text-gray-400 max-w-xl mx-auto mt-2 leading-relaxed">Trident cannot list events by transaction yet. View this transaction on Stellar Expert, then search the contract address shown there to see its events.</p>
+<div class="mt-7 flex flex-wrap items-center justify-center gap-3">
+<a href="https://stellar.expert/explorer/testnet/tx/abc" target="_blank" rel="noopener noreferrer" class="px-4 py-2 rounded-lg text-sm font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-500 bg-indigo-600 hover:bg-indigo-500 text-white">Open on Stellar Expert<svg class="ml-1 inline-block h-3 w-3 align-baseline" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+<path d="M4 2.5H2.5v7h7V8M6.5 2h3.5v3.5M10 2 5.5 6.5">
+</path>
+</svg>
+<span class="sr-only"> (opens in a new tab)</span>
+</a>
+<a href="/contract/CABC?network=testnet" class="px-4 py-2 rounded-lg text-sm font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-500 bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-white">Back to events</a>
+<a href="/explorer?network=testnet" class="px-4 py-2 rounded-lg text-sm font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-500 bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-white">Back to search</a>
+</div>
+</div>"
+`;
+
 exports[`StatePanel > renders unknown 1`] = `
 "<div class="rounded-xl border border-gray-800 bg-gray-900/60 px-6 py-12 text-center" role="alert" data-state="api_unreachable">
 <div class="text-red-300">

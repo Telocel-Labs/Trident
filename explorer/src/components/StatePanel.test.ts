@@ -12,6 +12,7 @@ const context = {
   currentLedger: 1120,
   eventsUrl: '/contract/CABC?network=testnet',
   searchUrl: '/explorer?network=testnet',
+  txUrl: 'https://stellar.expert/explorer/testnet/tx/abc',
 };
 
 describe('StatePanel', () => {

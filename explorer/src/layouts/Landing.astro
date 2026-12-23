@@ -1,7 +1,8 @@
 ---
+import '../styles/global.css';
 import '../styles/landing.css';
 import ExternalLink from '../components/ExternalLink.astro';
-import NavLink from '../components/NavLink.astro';
+import SiteHeader from '../components/SiteHeader.astro';
 import SkipLink from '../components/SkipLink.astro';
 
 interface Props {
@@ -26,21 +27,7 @@ const { title, description } = Astro.props;
   </head>
   <body class="min-h-full flex flex-col bg-black antialiased">
     <SkipLink />
-    <header class="sticky top-0 z-20 border-b border-white/10 bg-black/80 backdrop-blur">
-      <div class="mx-auto flex max-w-6xl items-center justify-between px-4 py-3.5 sm:px-6">
-        <a href="/" class="text-lg font-semibold tracking-tight text-white">Trident</a>
-        <nav class="flex items-center gap-5 text-sm text-white/70" aria-label="Main">
-          <NavLink href="/explorer" section={['/contract']}>Explorer</NavLink>
-          <NavLink href="/status">Status</NavLink>
-          <ExternalLink
-            href="https://docs.trident.dev"
-            class="hidden transition-colors hover:text-white sm:block">Docs</ExternalLink>
-          <ExternalLink
-            href="https://github.com/Telocel-Labs/Trident"
-            class="hidden transition-colors hover:text-white sm:block">GitHub</ExternalLink>
-        </nav>
-      </div>
-    </header>
+    <SiteHeader variant="landing" />
 
     <main id="main" tabindex="-1" class="scroll-mt-20 focus:outline-none flex-1">
       <slot />

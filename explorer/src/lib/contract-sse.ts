@@ -1,6 +1,6 @@
 import type { Network, StreamedEvent } from './types';
 import { INLINE_COPY } from './errors';
-import { truncate } from './format';
+import { esc, eventRowHtml, shouldNavigateOnRowClick } from './event-row';
 import { LiveBuffer } from './live-buffer';
 
 /* ------------------------------------------------------------------ *
@@ -31,15 +31,6 @@ const MAX_ROWS = 250;
 export function backoffDelay(attempt: number, random: () => number = Math.random): number {
   const base = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.max(0, attempt - 1));
   return Math.min(BACKOFF_MAX_MS, Math.round(base * (0.8 + random() * 0.4)));
-}
-
-function esc(v: unknown): string {
-  return String(v ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
 }
 
 function parseTopics(raw: string): string[] {
@@ -131,19 +122,20 @@ function clearNotice(): void {
 }
 
 function liveRowHtml(e: StreamedEvent): string {
-  const topics = parseTopics(e.topics);
-  const id = e.event_id ?? '';
-  const href = `/contract/${encodeURIComponent(e.contract_id || contractId)}/event/${encodeURIComponent(id)}?network=${network}`;
-  return `
-  <tr data-href="${esc(href)}"
-      class="hover:bg-gray-900/60 cursor-pointer transition-colors">
-    <td class="px-4 py-3 text-gray-400 whitespace-nowrap text-xs" title="${esc(e.ledger_timestamp)}">just now</td>
-    <td class="px-4 py-3 font-mono text-gray-300 text-xs">${esc(e.ledger_sequence)}</td>
-    <td class="px-4 py-3"><span class="px-2 py-0.5 rounded-full text-xs bg-indigo-900/50 text-indigo-300 font-medium">${esc(topics[0] ?? e.event_type)}</span></td>
-    <td class="px-4 py-3 font-mono text-gray-400 text-xs truncate max-w-[180px] hidden md:table-cell">${topics[1] ? esc(truncate(topics[1], 12, 8)) : '—'}</td>
-    <td class="px-4 py-3 hidden lg:table-cell font-mono text-xs text-gray-400">${e.transaction_hash ? esc(truncate(e.transaction_hash, 8, 6)) : '—'}</td>
-    <td class="px-4 py-3 hidden xl:table-cell font-mono text-xs text-gray-500 max-w-[200px] truncate" title="${esc(e.data)}">${e.data ? esc(String(e.data).slice(0, 60)) : '—'}</td>
-  </tr>`.trim();
+  return eventRowHtml(
+    {
+      id: e.event_id ?? '',
+      contract_id: e.contract_id || contractId,
+      ledger_sequence: e.ledger_sequence,
+      ledger_timestamp: e.ledger_timestamp,
+      transaction_hash: e.transaction_hash,
+      event_type: e.event_type,
+      topics: parseTopics(e.topics),
+      data: e.data,
+    },
+    network,
+    'just now',
+  );
 }
 
 /** True while inserting rows would move what the user is reading or aiming at. */
@@ -288,7 +280,19 @@ document.addEventListener('click', (e) => {
     return;
   }
   const row = target.closest<HTMLTableRowElement>('tr[data-href]');
-  if (row?.dataset.href && !target.closest('a')) {
+  if (
+    row?.dataset.href &&
+    shouldNavigateOnRowClick({
+      button: e.button ?? 0,
+      ctrlKey: e.ctrlKey,
+      metaKey: e.metaKey,
+      shiftKey: e.shiftKey,
+      altKey: e.altKey,
+      defaultPrevented: e.defaultPrevented,
+      onInteractive: Boolean(target.closest('a, button, input, select, textarea, label')),
+      selectedText: window.getSelection?.()?.toString() ?? '',
+    })
+  ) {
     window.location.href = row.dataset.href;
   }
 });
