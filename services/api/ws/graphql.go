@@ -46,8 +46,14 @@ type gqlMessage struct {
 
 // gqlSub is a GraphQL subscription registered with the Hub.
 type gqlSub struct {
-	cid  string
-	send chan []byte
+	cid string
+	// network is the authenticated key's network, captured from the
+	// connection's gqlSession at subscribe time (issue #1005): the hub only
+	// delivers events published for this network, so a key issued for one
+	// network cannot receive another network's live events over a
+	// subscription naming the same contract id.
+	network string
+	send    chan []byte
 	// onSlow is called at most once if this subscription's send buffer stays
 	// full for maxConsecutiveDrops broadcasts in a row (issue #224). A single
 	// connection can multiplex several subscriptions, so the callback closes
@@ -56,6 +62,14 @@ type gqlSub struct {
 }
 
 func (s *gqlSub) getContractID() string { return s.cid }
+func (s *gqlSub) getNetwork() string    { return s.network }
+
+// getTopic0 always returns "" (no hub-level filter): a GraphQL subscription's
+// topic0 filter is applied by gqlForward against the raw event payload
+// instead (see gqlMatchesTopic0), which predates the hub-level topic0
+// parameter added for REST WS (#1004) and is left as-is here since it is
+// already covered by TestGQLHandler_Topic0Filter.
+func (s *gqlSub) getTopic0() string { return "" }
 func (s *gqlSub) trySend(msg []byte) bool {
 	select {
 	case s.send <- msg:
@@ -365,9 +379,10 @@ func serveGQL(conn net.Conn, bufrw *bufio.ReadWriter, hub *Hub, deps GraphQLDeps
 					continue
 				}
 				sub := &gqlSub{
-					cid:    contractID,
-					send:   make(chan []byte, sendBufSize),
-					onSlow: func() { closeSlowOnce.Do(func() { close(closeSlow) }) },
+					cid:     contractID,
+					network: session.network,
+					send:    make(chan []byte, sendBufSize),
+					onSlow:  func() { closeSlowOnce.Do(func() { close(closeSlow) }) },
 				}
 				hub.register(sub)
 				subs[msg.ID] = sub

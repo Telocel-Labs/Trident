@@ -102,7 +102,7 @@ func routeBindings() []routeBinding {
 			return handlers.VersionHandler(d.pool)
 		}),
 		documented("GET", "/v1/events", func(d routeDeps) http.Handler {
-			return http.HandlerFunc(handlers.ListEvents)
+			return handlers.ListEvents(d.pool)
 		}),
 		documented("POST", "/v1/events/batch", func(d routeDeps) http.Handler {
 			return http.HandlerFunc(handlers.BatchGetEvents)

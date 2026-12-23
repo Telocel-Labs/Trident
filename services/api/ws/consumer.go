@@ -24,10 +24,65 @@ const groupName = "trident-api"
 // internal references don't all need renaming.
 const streamKey = StreamKey
 
-// streamEntry is the JSON structure expected in each Redis Stream message value.
+// streamEntry is one decoded Redis Stream message: the (network, contractId,
+// topic0) used for hub routing, plus the full set of stream fields re-encoded
+// as the JSON payload forwarded to subscribers.
+//
+// The indexer (crates/indexer/src/redis_stream/mod.rs) writes flat fields per
+// entry — contract_id, network, topics (a JSON-array string), data, and
+// others — the same shape handlers.newSSEEvent decodes for SSE. This used to
+// be parsed here as a single nested "data" field containing its own
+// contract_id/payload, which never matched what the indexer actually writes;
+// fixed as part of #1004/#1005/#1006 since correct network and topic0
+// extraction is required to route on them at all.
 type streamEntry struct {
-	ContractID string          `json:"contract_id"`
-	Payload    json.RawMessage `json:"payload"`
+	ContractID string
+	Network    string
+	Topic0     string
+	Payload    json.RawMessage
+}
+
+// decodeStreamEntry builds a streamEntry from one Redis Stream message's
+// field values. It returns ok=false for a malformed entry (no contract_id) so
+// callers can XACK and skip it without blocking the stream.
+func decodeStreamEntry(values map[string]any) (streamEntry, bool) {
+	contractID := redisString(values["contract_id"])
+	if contractID == "" {
+		return streamEntry{}, false
+	}
+
+	var topics []string
+	_ = json.Unmarshal([]byte(redisString(values["topics"])), &topics)
+	var topic0 string
+	if len(topics) > 0 {
+		topic0 = topics[0]
+	}
+
+	payload, err := json.Marshal(values)
+	if err != nil {
+		return streamEntry{}, false
+	}
+
+	return streamEntry{
+		ContractID: contractID,
+		Network:    redisString(values["network"]),
+		Topic0:     topic0,
+		Payload:    payload,
+	}, true
+}
+
+// redisString converts one Redis Stream field value (always a string or byte
+// slice from go-redis) to a string, matching handlers.redisString's
+// behaviour so both transports decode the same entries identically.
+func redisString(value any) string {
+	switch value := value.(type) {
+	case string:
+		return value
+	case []byte:
+		return string(value)
+	default:
+		return ""
+	}
 }
 
 // StartConsumer begins a Redis Streams consumer group reader. It creates the
@@ -102,9 +157,9 @@ func StartConsumer(ctx context.Context, rdb *redis.Client, hub *Hub) {
 		for _, stream := range entries {
 			for _, msg := range stream.Messages {
 				// msg.ID is the message id we must XACK after processing.
-				raw, ok := msg.Values["data"]
+				entry, ok := decodeStreamEntry(msg.Values)
 				if !ok {
-					slog.Warn("ws: stream message missing 'data' field", "id", msg.ID)
+					slog.Warn("ws: stream message missing or malformed contract_id", "id", msg.ID)
 					// Acknowledge to avoid stuck messages, since we can't process it.
 					if err := rdb.XAck(ctx, streamKey, groupName, msg.ID).Err(); err != nil {
 						slog.Warn("ws: failed to XACK malformed message", "id", msg.ID, "err", err)
@@ -112,33 +167,7 @@ func StartConsumer(ctx context.Context, rdb *redis.Client, hub *Hub) {
 					continue
 				}
 
-				rawStr, ok := raw.(string)
-				if !ok {
-					slog.Warn("ws: stream message 'data' is not a string", "id", msg.ID)
-					if err := rdb.XAck(ctx, streamKey, groupName, msg.ID).Err(); err != nil {
-						slog.Warn("ws: failed to XACK malformed message", "id", msg.ID, "err", err)
-					}
-					continue
-				}
-
-				var entry streamEntry
-				if err := json.Unmarshal([]byte(rawStr), &entry); err != nil {
-					slog.Warn("ws: failed to unmarshal stream entry", "id", msg.ID, "err", err)
-					if err := rdb.XAck(ctx, streamKey, groupName, msg.ID).Err(); err != nil {
-						slog.Warn("ws: failed to XACK malformed message", "id", msg.ID, "err", err)
-					}
-					continue
-				}
-
-				if entry.ContractID == "" {
-					slog.Warn("ws: stream entry missing contract_id", "id", msg.ID)
-					if err := rdb.XAck(ctx, streamKey, groupName, msg.ID).Err(); err != nil {
-						slog.Warn("ws: failed to XACK malformed message", "id", msg.ID, "err", err)
-					}
-					continue
-				}
-
-				hub.Broadcast(entry.ContractID, entry.Payload)
+				hub.Broadcast(entry.Network, entry.ContractID, entry.Topic0, entry.Payload)
 
 				// Acknowledge the message after successful broadcast.
 				if err := rdb.XAck(ctx, streamKey, groupName, msg.ID).Err(); err != nil {
@@ -172,9 +201,9 @@ func recoverPending(ctx context.Context, rdb *redis.Client, hub *Hub, consumerNa
 	}
 
 	for _, msg := range messages {
-		raw, ok := msg.Values["data"]
+		entry, ok := decodeStreamEntry(msg.Values)
 		if !ok {
-			slog.Warn("ws: recovered message missing 'data'", "id", msg.ID)
+			slog.Warn("ws: recovered message missing or malformed contract_id", "id", msg.ID)
 			// Acknowledge to avoid loops.
 			if err := rdb.XAck(ctx2, streamKey, groupName, msg.ID).Err(); err != nil {
 				slog.Warn("ws: failed to XACK recovered malformed message", "id", msg.ID, "err", err)
@@ -182,33 +211,7 @@ func recoverPending(ctx context.Context, rdb *redis.Client, hub *Hub, consumerNa
 			continue
 		}
 
-		rawStr, ok := raw.(string)
-		if !ok {
-			slog.Warn("ws: recovered message 'data' not string", "id", msg.ID)
-			if err := rdb.XAck(ctx2, streamKey, groupName, msg.ID).Err(); err != nil {
-				slog.Warn("ws: failed to XACK recovered malformed message", "id", msg.ID, "err", err)
-			}
-			continue
-		}
-
-		var entry streamEntry
-		if err := json.Unmarshal([]byte(rawStr), &entry); err != nil {
-			slog.Warn("ws: failed to unmarshal recovered entry", "id", msg.ID, "err", err)
-			if err := rdb.XAck(ctx2, streamKey, groupName, msg.ID).Err(); err != nil {
-				slog.Warn("ws: failed to XACK recovered malformed message", "id", msg.ID, "err", err)
-			}
-			continue
-		}
-
-		if entry.ContractID == "" {
-			slog.Warn("ws: recovered entry missing contract_id", "id", msg.ID)
-			if err := rdb.XAck(ctx2, streamKey, groupName, msg.ID).Err(); err != nil {
-				slog.Warn("ws: failed to XACK recovered malformed message", "id", msg.ID, "err", err)
-			}
-			continue
-		}
-
-		hub.Broadcast(entry.ContractID, entry.Payload)
+		hub.Broadcast(entry.Network, entry.ContractID, entry.Topic0, entry.Payload)
 		if err := rdb.XAck(ctx2, streamKey, groupName, msg.ID).Err(); err != nil {
 			slog.Warn("ws: failed to XACK recovered message", "id", msg.ID, "err", err)
 		}

@@ -162,7 +162,7 @@ func TestRESTListEventsHandler_TableDriven(t *testing.T) {
 
 			req := httptest.NewRequest(http.MethodGet, tt.target, nil)
 			rr := httptest.NewRecorder()
-			handlers.ListEvents(rr, req)
+			handlers.ListEvents(nil)(rr, req)
 
 			if rr.Code != tt.wantStatus {
 				t.Fatalf("status: got %d, want %d; body: %s", rr.Code, tt.wantStatus, rr.Body.String())

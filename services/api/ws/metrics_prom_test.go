@@ -54,8 +54,8 @@ func TestHub_BroadcastUpdatesMessageCounters(t *testing.T) {
 	sentBefore := testutil.ToFloat64(metrics.WSMessagesTotal.WithLabelValues("sent"))
 	droppedBefore := testutil.ToFloat64(metrics.WSMessagesTotal.WithLabelValues("dropped"))
 
-	h.Broadcast("contract-msg", []byte("first"))  // fills the buffer, delivered
-	h.Broadcast("contract-msg", []byte("second")) // buffer full, dropped
+	h.Broadcast("", "contract-msg", "", []byte("first"))  // fills the buffer, delivered
+	h.Broadcast("", "contract-msg", "", []byte("second")) // buffer full, dropped
 
 	if got := testutil.ToFloat64(metrics.WSMessagesTotal.WithLabelValues("sent")); got != sentBefore+1 {
 		t.Errorf("sent counter: want %v, got %v", sentBefore+1, got)

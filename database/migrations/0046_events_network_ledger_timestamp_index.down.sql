@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS idx_soroban_events_network_ledger_timestamp;

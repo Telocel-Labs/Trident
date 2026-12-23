@@ -5,6 +5,7 @@ package validation
 import (
 	"fmt"
 	"regexp"
+	"time"
 )
 
 // Validation limits for GET /v1/events.
@@ -25,6 +26,14 @@ const (
 // soroban_events); the same reasoning and the same ~7-day-at-Stellar's-~5s-
 // ledger-close-time width applies anywhere a ledger range drives a scan.
 const MaxLedgerRange = 120_000
+
+// MaxEventsTimeRange caps the width of the from/to timestamp window on
+// GET /v1/events (issue #1003). Chosen generously relative to MaxLedgerRange
+// (120,000 ledgers is roughly a week at Stellar's ~5s ledger close time): a
+// week-wide ledger scan is already the accepted cost for an explicit ledger
+// range, so a week-wide time window translates into a comparable scan rather
+// than a new, looser limit.
+const MaxEventsTimeRange = 7 * 24 * time.Hour
 
 // validEventTypes holds the accepted values for the ?event_type filter.
 var validEventTypes = map[string]bool{
@@ -57,6 +66,12 @@ type QueryEventsParams struct {
 	Limit      int
 	LedgerFrom *int64
 	LedgerTo   *int64
+	// TimeFrom/TimeTo are the optional from/to RFC3339 window (issue #1003).
+	// Never set at the same time as LedgerFrom/LedgerTo -- ValidateQueryEvents
+	// rejects a request that supplies both kinds of range, so the handler
+	// only ever needs to translate one of them into a ledger_sequence bound.
+	TimeFrom   *time.Time
+	TimeTo     *time.Time
 	ContractID string
 	Cursor     string
 	EventType  string // empty = no filter; otherwise "contract", "system", or "diagnostic"
@@ -80,8 +95,15 @@ type QueryEventsParams struct {
 // indexed, paginated scan, not a live aggregation, so there is no reason to
 // force both bounds just to apply the width cap. The cap in MaxLedgerRange
 // applies only once both bounds are given (issue #686).
+//
+//   - from/to:    RFC3339 timestamps (issue #1003); both or neither, like
+//     ledgerFrom/ledgerTo, and capped in width by MaxEventsTimeRange. Mutually
+//     exclusive with ledgerFrom/ledgerTo -- combining a time window with a
+//     ledger window would need AND-vs-OR semantics defined and is rejected
+//     outright instead, since no caller needs both at once and the ambiguity
+//     is not worth carrying.
 func ValidateQueryEvents(
-	limitStr, ledgerFromStr, ledgerToStr, contractID, cursor, eventTypeStr string,
+	limitStr, ledgerFromStr, ledgerToStr, fromStr, toStr, contractID, cursor, eventTypeStr string,
 ) (*QueryEventsParams, *ValidationError) {
 	p := &QueryEventsParams{
 		ContractID: contractID,
@@ -102,6 +124,20 @@ func ValidateQueryEvents(
 		return nil, Errorf("ledgerTo", "range (ledgerTo - ledgerFrom) must not exceed %d ledgers", MaxLedgerRange)
 	}
 	p.LedgerFrom, p.LedgerTo = from, to
+
+	if fromStr != "" || toStr != "" {
+		if from != nil || to != nil {
+			return nil, Errorf("from", "cannot be combined with ledgerFrom/ledgerTo; use one or the other")
+		}
+		if fromStr == "" || toStr == "" {
+			return nil, Errorf("from", "from and to must both be set when either is provided")
+		}
+		timeFrom, timeTo, verr := ValidateTimeRange("from", "to", fromStr, toStr, MaxEventsTimeRange)
+		if verr != nil {
+			return nil, verr
+		}
+		p.TimeFrom, p.TimeTo = &timeFrom, &timeTo
+	}
 
 	if verr := ValidateContractID("contractId", contractID); verr != nil {
 		return nil, verr

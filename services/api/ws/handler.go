@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Depo-dev/trident/services/api/internal/httputil"
+	"github.com/Depo-dev/trident/services/api/middleware"
 	"github.com/Depo-dev/trident/services/api/validation"
 )
 
@@ -44,7 +45,12 @@ const (
 // Query parameters:
 //
 //	contractId – required; only events for this contract are delivered.
-//	topic0     – optional filter (reserved for future use by the consumer).
+//	topic0     – optional; only events whose first topic equals this value are
+//	             delivered (issue #1004). Matches the SSE and GraphQL behaviour.
+//
+// The connection's network (from the authenticated API key, issue #1005) is
+// also applied: only events published for that network are delivered, even
+// if the request also names a contractId that exists on another network.
 //
 // Issue #15: the server sends a ping frame every 30 s and enforces a 60 s
 // read deadline so dead connections are detected and goroutines do not leak.
@@ -78,6 +84,8 @@ func Handler(hub *Hub) http.HandlerFunc {
 
 		c := &client{
 			contractID: contractID,
+			network:    middleware.NetworkFromContext(r.Context()),
+			topic0:     q.Get("topic0"),
 			send:       make(chan []byte, sendBufSize),
 			closeSlow:  make(chan struct{}),
 		}

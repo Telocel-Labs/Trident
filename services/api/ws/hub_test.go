@@ -3,6 +3,7 @@ package ws
 import (
 	"sync"
 	"testing"
+	"time"
 )
 
 // TestHub_RegisterAndBroadcast verifies that a registered client receives
@@ -17,7 +18,7 @@ func TestHub_RegisterAndBroadcast(t *testing.T) {
 	h.register(c)
 
 	msg := []byte(`{"event":"transfer"}`)
-	h.Broadcast("contract-abc", msg)
+	h.Broadcast("", "contract-abc", "", msg)
 
 	select {
 	case got := <-c.send:
@@ -40,7 +41,7 @@ func TestHub_BroadcastDoesNotDeliverToOtherContracts(t *testing.T) {
 	}
 	h.register(c)
 
-	h.Broadcast("contract-abc", []byte(`{"event":"irrelevant"}`))
+	h.Broadcast("", "contract-abc", "", []byte(`{"event":"irrelevant"}`))
 
 	select {
 	case got := <-c.send:
@@ -101,7 +102,7 @@ func TestHub_MultipleClientsPerContract(t *testing.T) {
 		h.register(clients[i])
 	}
 
-	h.Broadcast("shared", []byte(`{"event":"mint"}`))
+	h.Broadcast("", "shared", "", []byte(`{"event":"mint"}`))
 
 	for i, c := range clients {
 		select {
@@ -128,7 +129,7 @@ func TestHub_SlowClientDropsMessage(t *testing.T) {
 	// This must not block.
 	done := make(chan struct{})
 	go func() {
-		h.Broadcast("contract-slow", []byte("dropped"))
+		h.Broadcast("", "contract-slow", "", []byte("dropped"))
 		close(done)
 	}()
 
@@ -157,7 +158,7 @@ func TestHub_SlowConsumerIsDisconnectedAfterThreshold(t *testing.T) {
 	c.send <- []byte("pre-fill") // fill the buffer; the client never drains it
 
 	for i := 0; i < maxConsecutiveDrops-1; i++ {
-		h.Broadcast("contract-stalled", []byte("dropped"))
+		h.Broadcast("", "contract-stalled", "", []byte("dropped"))
 		select {
 		case <-c.closeSlow:
 			t.Fatalf("disconnected after %d drops, want %d", i+1, maxConsecutiveDrops)
@@ -166,7 +167,7 @@ func TestHub_SlowConsumerIsDisconnectedAfterThreshold(t *testing.T) {
 	}
 
 	// This broadcast reaches the threshold and must trigger disconnect().
-	h.Broadcast("contract-stalled", []byte("final-drop"))
+	h.Broadcast("", "contract-stalled", "", []byte("final-drop"))
 
 	select {
 	case <-c.closeSlow:
@@ -191,9 +192,9 @@ func TestHub_SuccessfulSendResetsDropStreak(t *testing.T) {
 
 	for i := 0; i < maxConsecutiveDrops*3; i++ {
 		c.send <- []byte("fill")
-		h.Broadcast("contract-bursty", []byte("dropped")) // buffer full -> dropped
+		h.Broadcast("", "contract-bursty", "", []byte("dropped")) // buffer full -> dropped
 		<-c.send                                          // drain -> next send succeeds
-		h.Broadcast("contract-bursty", []byte("delivered"))
+		h.Broadcast("", "contract-bursty", "", []byte("delivered"))
 		<-c.send
 
 		select {
@@ -223,7 +224,7 @@ func TestHub_ConcurrentRegisterUnregister(t *testing.T) {
 			case <-stop:
 				return
 			default:
-				h.Broadcast("shared", msg)
+				h.Broadcast("", "shared", "", msg)
 			}
 		}
 	}()
@@ -252,3 +253,170 @@ func TestHub_ConcurrentRegisterUnregister(t *testing.T) {
 		t.Errorf("want 0 clients after concurrent churn, got %d", remaining)
 	}
 }
+
+// TestHub_Topic0Filter verifies that a REST WebSocket client with a topic0
+// filter receives only events whose topic0 matches, while a client with no
+// filter receives everything on the same contract (issue #1004 AC).
+func TestHub_Topic0Filter(t *testing.T) {
+	h := NewHub()
+
+	filtered := &client{contractID: "C1", topic0: "transfer", send: make(chan []byte, 8)}
+	unfiltered := &client{contractID: "C1", send: make(chan []byte, 8)}
+	h.register(filtered)
+	h.register(unfiltered)
+
+	h.Broadcast("", "C1", "mint", []byte(`{"event":"mint"}`))
+	h.Broadcast("", "C1", "transfer", []byte(`{"event":"transfer"}`))
+
+	select {
+	case got := <-filtered.send:
+		if string(got) != `{"event":"transfer"}` {
+			t.Errorf("filtered client: want only the transfer event, got %q", got)
+		}
+	default:
+		t.Fatal("filtered client: expected the matching transfer event, got none")
+	}
+	select {
+	case extra := <-filtered.send:
+		t.Errorf("filtered client: did not expect a second message, got %q", extra)
+	default:
+	}
+
+	gotCount := len(unfiltered.send)
+	if gotCount != 2 {
+		t.Errorf("unfiltered client: want both events (no filter), got %d", gotCount)
+	}
+}
+
+// TestHub_NetworkScoping verifies that a subscriber is only delivered events
+// published for its own network, even when the contractId matches (issue
+// #1005 AC).
+func TestHub_NetworkScoping(t *testing.T) {
+	h := NewHub()
+
+	testnetClient := &client{contractID: "C1", network: "testnet", send: make(chan []byte, 8)}
+	mainnetClient := &client{contractID: "C1", network: "mainnet", send: make(chan []byte, 8)}
+	h.register(testnetClient)
+	h.register(mainnetClient)
+
+	h.Broadcast("mainnet", "C1", "", []byte(`{"event":"mainnet-only"}`))
+
+	select {
+	case <-testnetClient.send:
+		t.Error("testnet client must not receive a mainnet event for the same contractId")
+	default:
+	}
+	select {
+	case got := <-mainnetClient.send:
+		if string(got) != `{"event":"mainnet-only"}` {
+			t.Errorf("mainnet client: unexpected payload %q", got)
+		}
+	default:
+		t.Fatal("mainnet client: expected the mainnet event, got none")
+	}
+}
+
+// TestHub_NetworkScoping_NoNetworkFieldReachesNoSubscriber verifies that an
+// entry with no network field (network == "") is not delivered to any
+// network-scoped subscriber (issue #1005 AC), matching the rule
+// crates/api/src/services/events.rs applies to REST reads.
+func TestHub_NetworkScoping_NoNetworkFieldReachesNoSubscriber(t *testing.T) {
+	h := NewHub()
+
+	c := &client{contractID: "C1", network: "mainnet", send: make(chan []byte, 8)}
+	h.register(c)
+
+	h.Broadcast("", "C1", "", []byte(`{"event":"no-network"}`))
+
+	select {
+	case <-c.send:
+		t.Error("network-scoped client must not receive an entry with no network field")
+	default:
+	}
+}
+
+// TestHub_BroadcastOnlyVisitsMatchingGroup verifies the indexing fix (issue
+// #1006): a broadcast to one (network, contractId) group does not touch
+// subscribers registered under a different contractId or network.
+func TestHub_BroadcastOnlyVisitsMatchingGroup(t *testing.T) {
+	h := NewHub()
+
+	target := &client{contractID: "busy", network: "mainnet", send: make(chan []byte, 1)}
+	other := &client{contractID: "quiet", network: "mainnet", send: make(chan []byte, 1)}
+	h.register(target)
+	h.register(other)
+
+	h.Broadcast("mainnet", "busy", "", []byte("hello"))
+
+	select {
+	case <-target.send:
+	default:
+		t.Fatal("target client: expected the broadcast message, got none")
+	}
+	select {
+	case got := <-other.send:
+		t.Errorf("other client (different contractId): did not expect a message, got %q", got)
+	default:
+	}
+}
+
+// TestHub_RegisterUnregisterProceedDuringBroadcast exercises issue #1006's
+// AC that register/unregister are not blocked while a broadcast to a slow
+// subscriber is in progress: Broadcast only holds the hub's lock long enough
+// to snapshot matching subscribers, so the (blocking) send below must not
+// prevent a concurrent register/unregister from completing.
+func TestHub_RegisterUnregisterProceedDuringBroadcast(t *testing.T) {
+	h := NewHub()
+
+	slow := &blockingSubscriber{contractID: "slow-group", started: make(chan struct{}), unblock: make(chan struct{})}
+	h.register(slow)
+
+	broadcastDone := make(chan struct{})
+	go func() {
+		h.Broadcast("", "slow-group", "", []byte("to-slow-subscriber"))
+		close(broadcastDone)
+	}()
+
+	// Give the broadcaster a moment to enter trySend and block there.
+	<-slow.started
+
+	registerDone := make(chan struct{})
+	go func() {
+		other := &client{contractID: "other-group", send: make(chan []byte, 1)}
+		h.register(other)
+		h.unregister(other)
+		close(registerDone)
+	}()
+
+	select {
+	case <-registerDone:
+		// Register/unregister completed while the broadcast to the slow
+		// subscriber was still blocked in trySend — the fix works.
+	case <-time.After(2 * time.Second):
+		t.Fatal("register/unregister did not complete while a broadcast was in progress")
+	}
+
+	close(slow.unblock)
+	<-broadcastDone
+}
+
+// blockingSubscriber is a subscriber whose trySend blocks until unblock is
+// closed, simulating a slow consumer mid-send for
+// TestHub_RegisterUnregisterProceedDuringBroadcast.
+type blockingSubscriber struct {
+	contractID string
+	started    chan struct{}
+	unblock    chan struct{}
+	once       sync.Once
+}
+
+func (b *blockingSubscriber) getContractID() string { return b.contractID }
+func (b *blockingSubscriber) getNetwork() string    { return "" }
+func (b *blockingSubscriber) getTopic0() string     { return "" }
+func (b *blockingSubscriber) trySend(msg []byte) bool {
+	b.once.Do(func() { close(b.started) })
+	<-b.unblock
+	return true
+}
+func (b *blockingSubscriber) shutdown()   {}
+func (b *blockingSubscriber) disconnect() {}
