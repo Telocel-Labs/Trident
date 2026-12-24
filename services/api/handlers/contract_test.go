@@ -124,7 +124,7 @@ func TestContract_OpenAPIResponseValidation(t *testing.T) {
 		req.Header.Set("X-API-Key", "contract-test-key")
 		rr := httptest.NewRecorder()
 
-		wrapRateLimited(http.HandlerFunc(handlers.ListEvents)).ServeHTTP(rr, req)
+		wrapRateLimited(handlers.ListEvents(nil)).ServeHTTP(rr, req)
 
 		contracttest.ValidateResponse(t, router, req, rr.Code, rr.Header(), rr.Body.Bytes())
 	})

@@ -16,6 +16,11 @@ var (
 	metricSlowConsumerDisconnects atomic.Int64
 )
 
+// activeHub is set by NewHub so WriteMetrics can report hub-dependent gauges
+// (issue #1006) without threading a *Hub through every caller — there is
+// exactly one Hub per process (services/api/main.go).
+var activeHub *Hub
+
 // WriteMetrics writes the WS/GraphQL backpressure counters in Prometheus text
 // format. Mounted into the API's /metrics endpoint by handlers.MetricsHandler.
 func WriteMetrics(w io.Writer) {
@@ -26,4 +31,6 @@ func WriteMetrics(w io.Writer) {
 	_, _ = fmt.Fprintf(w, "# HELP trident_ws_slow_consumer_disconnects_total Subscribers disconnected for exceeding the consecutive-drop threshold.\n")
 	_, _ = fmt.Fprintf(w, "# TYPE trident_ws_slow_consumer_disconnects_total counter\n")
 	_, _ = fmt.Fprintf(w, "trident_ws_slow_consumer_disconnects_total %d\n", metricSlowConsumerDisconnects.Load())
+
+	writeSubscriberMetrics(w)
 }

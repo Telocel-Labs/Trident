@@ -44,7 +44,7 @@ func TestRESTGraphQLParity_EventFields(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodGet, "/v1/events?limit=1", nil)
 	rr := httptest.NewRecorder()
-	handlers.ListEvents(rr, req)
+	handlers.ListEvents(nil)(rr, req)
 
 	if rr.Code != http.StatusOK {
 		t.Fatalf("want 200, got %d", rr.Code)
@@ -124,7 +124,7 @@ func TestRESTGraphQLParity_PaginationCursorRoundTrip(t *testing.T) {
 	// First page.
 	req1 := httptest.NewRequest(http.MethodGet, "/v1/events?limit=1", nil)
 	rr1 := httptest.NewRecorder()
-	handlers.ListEvents(rr1, req1)
+	handlers.ListEvents(nil)(rr1, req1)
 
 	if rr1.Code != http.StatusOK {
 		t.Fatalf("page 1: want 200, got %d", rr1.Code)
@@ -150,7 +150,7 @@ func TestRESTGraphQLParity_PaginationCursorRoundTrip(t *testing.T) {
 	// Second page using the cursor.
 	req2 := httptest.NewRequest(http.MethodGet, "/v1/events?limit=1&cursor="+reshuffled, nil)
 	rr2 := httptest.NewRecorder()
-	handlers.ListEvents(rr2, req2)
+	handlers.ListEvents(nil)(rr2, req2)
 
 	if rr2.Code != http.StatusOK {
 		t.Fatalf("page 2: want 200, got %d", rr2.Code)

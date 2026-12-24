@@ -112,7 +112,7 @@ func TestListEventsBadInputReturnsCanonicalEnvelope(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/v1/events"+tt.query, nil)
 			rec := httptest.NewRecorder()
 
-			handlers.ListEvents(rec, req)
+			handlers.ListEvents(nil)(rec, req)
 
 			assertInvalidArgument(t, rec, tt.wantField)
 		})

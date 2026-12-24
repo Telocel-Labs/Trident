@@ -230,6 +230,26 @@ paths:
             type: integer
             minimum: 0
           description: Upper bound of ledger range (inclusive)
+        - name: from
+          in: query
+          schema:
+            type: string
+            format: date-time
+          description: >-
+            Lower bound of a wall-clock time window (RFC 3339), translated
+            server-side to a ledger range. Must be provided together with
+            `to`, and cannot be combined with ledgerFrom/ledgerTo.
+          example: "2024-01-02T15:04:05Z"
+        - name: to
+          in: query
+          schema:
+            type: string
+            format: date-time
+          description: >-
+            Upper bound of a wall-clock time window (RFC 3339), exclusive.
+            Must be provided together with `from`, and cannot be combined
+            with ledgerFrom/ledgerTo.
+          example: "2024-01-03T15:04:05Z"
         - name: event_type
           in: query
           schema:

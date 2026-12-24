@@ -22,6 +22,20 @@ Every stream entry carries `network` and the event UUID (`id`, also written as
 pushed. SSE applies the authenticated key's network the same way, and sends a
 `: ping` comment every 15 seconds on an idle stream so proxies do not close it.
 
+## WebSocket (`/ws`)
+
+The REST WebSocket endpoint takes `contractId` (required) and `topic0`
+(optional) as query parameters on the upgrade request, e.g.
+`/ws?contractId=C...&topic0=transfer`. A client with no `topic0` receives
+every topic on the contract; one with `topic0` set receives only events whose
+first topic equals it, the same matching rule SSE (`topic_0` above) and
+GraphQL subscriptions (`docs/site/websocket/subscription-format.mdx`) apply,
+so all three live transports agree (issue #1004).
+
+As with gRPC `StreamEvents` and SSE, delivery is scoped to the authenticated
+API key's network: an event published for another network is never delivered
+over `/ws`, even to a subscriber whose `contractId` matches (issue #1005).
+
 ## Resuming
 
 `start_id` is a Redis stream entry ID — `<millis>-<seq>` — normally the last ID

@@ -144,7 +144,7 @@ func TestGQLTransport_QueryAndSubscriptionOnOneConnection(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 
-	hub.Broadcast("CLIVE", []byte(`{"id":"live-1","contract_id":"CLIVE","topics":[]}`))
+	hub.Broadcast("", "CLIVE", "", []byte(`{"id":"live-1","contract_id":"CLIVE","topics":[]}`))
 
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	msg := readGQLFrame(t, r)

@@ -63,7 +63,7 @@ func TestIntegration_ListEventsWithFilters(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, url, nil)
 	rr := httptest.NewRecorder()
 
-	handlers.ListEvents(rr, req)
+	handlers.ListEvents(nil)(rr, req)
 
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", rr.Code)
@@ -163,7 +163,7 @@ func TestIntegration_GRPCBackendUnavailable(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/v1/events", nil)
 	rr := httptest.NewRecorder()
 
-	handlers.ListEvents(rr, req)
+	handlers.ListEvents(nil)(rr, req)
 
 	if rr.Code != http.StatusServiceUnavailable {
 		t.Errorf("expected 503, got %d", rr.Code)

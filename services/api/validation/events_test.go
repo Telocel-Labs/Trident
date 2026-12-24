@@ -10,7 +10,7 @@ import (
 // ── ValidateQueryEvents ───────────────────────────────────────────────────────
 
 func TestValidateQueryEvents_Defaults(t *testing.T) {
-	p, err := validation.ValidateQueryEvents("", "", "", "", "", "")
+	p, err := validation.ValidateQueryEvents("", "", "", "", "", "", "", "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -34,7 +34,7 @@ func TestValidateQueryEvents_ValidLimit(t *testing.T) {
 		{"50", 50},
 		{"200", 200},
 	} {
-		p, err := validation.ValidateQueryEvents(tc.input, "", "", "", "", "")
+		p, err := validation.ValidateQueryEvents(tc.input, "", "", "", "", "", "", "")
 		if err != nil {
 			t.Errorf("limit=%q: unexpected error: %v", tc.input, err)
 			continue
@@ -47,7 +47,7 @@ func TestValidateQueryEvents_ValidLimit(t *testing.T) {
 
 func TestValidateQueryEvents_InvalidLimit(t *testing.T) {
 	for _, bad := range []string{"0", "201", "-1", "abc", "1.5"} {
-		_, err := validation.ValidateQueryEvents(bad, "", "", "", "", "")
+		_, err := validation.ValidateQueryEvents(bad, "", "", "", "", "", "", "")
 		if err == nil {
 			t.Errorf("limit=%q: expected validation error", bad)
 		} else if err.Field != "limit" {
@@ -57,7 +57,7 @@ func TestValidateQueryEvents_InvalidLimit(t *testing.T) {
 }
 
 func TestValidateQueryEvents_ValidLedgerRange(t *testing.T) {
-	p, err := validation.ValidateQueryEvents("", "100", "200", "", "", "")
+	p, err := validation.ValidateQueryEvents("", "100", "200", "", "", "", "", "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -67,7 +67,7 @@ func TestValidateQueryEvents_ValidLedgerRange(t *testing.T) {
 }
 
 func TestValidateQueryEvents_LedgerFromGreaterThanLedgerTo(t *testing.T) {
-	_, err := validation.ValidateQueryEvents("", "500", "100", "", "", "")
+	_, err := validation.ValidateQueryEvents("", "500", "100", "", "", "", "", "")
 	if err == nil {
 		t.Fatal("expected validation error for ledgerFrom > ledgerTo")
 	}
@@ -81,7 +81,7 @@ func TestValidateQueryEvents_LedgerFromGreaterThanLedgerTo(t *testing.T) {
 // aggregation, so there is no reason to force both bounds just to apply the
 // width cap.
 func TestValidateQueryEvents_OneSidedRangeIsNotWidthChecked(t *testing.T) {
-	p, err := validation.ValidateQueryEvents("", "0", "", "", "", "")
+	p, err := validation.ValidateQueryEvents("", "0", "", "", "", "", "", "")
 	if err != nil {
 		t.Fatalf("unexpected error for a one-sided range: %v", err)
 	}
@@ -92,7 +92,7 @@ func TestValidateQueryEvents_OneSidedRangeIsNotWidthChecked(t *testing.T) {
 
 func TestValidateQueryEvents_RangeAtCap_Accepted(t *testing.T) {
 	to := strconv.Itoa(validation.MaxLedgerRange)
-	_, err := validation.ValidateQueryEvents("", "0", to, "", "", "")
+	_, err := validation.ValidateQueryEvents("", "0", to, "", "", "", "", "")
 	if err != nil {
 		t.Fatalf("unexpected error for a range exactly at the cap: %v", err)
 	}
@@ -100,7 +100,7 @@ func TestValidateQueryEvents_RangeAtCap_Accepted(t *testing.T) {
 
 func TestValidateQueryEvents_RangeOverCap_Rejected(t *testing.T) {
 	to := strconv.Itoa(validation.MaxLedgerRange + 1)
-	_, err := validation.ValidateQueryEvents("", "0", to, "", "", "")
+	_, err := validation.ValidateQueryEvents("", "0", to, "", "", "", "", "")
 	if err == nil {
 		t.Fatal("expected validation error for a range one ledger over the cap")
 	}
@@ -110,11 +110,11 @@ func TestValidateQueryEvents_RangeOverCap_Rejected(t *testing.T) {
 }
 
 func TestValidateQueryEvents_NegativeLedger(t *testing.T) {
-	for field, args := range map[string][6]string{
-		"ledgerFrom": {"", "-1", "", "", "", ""},
-		"ledgerTo":   {"", "", "-5", "", "", ""},
+	for field, args := range map[string][8]string{
+		"ledgerFrom": {"", "-1", "", "", "", "", "", ""},
+		"ledgerTo":   {"", "", "-5", "", "", "", "", ""},
 	} {
-		_, err := validation.ValidateQueryEvents(args[0], args[1], args[2], args[3], args[4], args[5])
+		_, err := validation.ValidateQueryEvents(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7])
 		if err == nil {
 			t.Errorf("%s: expected error for negative value", field)
 		} else if err.Field != field {
@@ -126,7 +126,7 @@ func TestValidateQueryEvents_NegativeLedger(t *testing.T) {
 func TestValidateQueryEvents_ValidContractID(t *testing.T) {
 	// 56-char strkey starting with C
 	validID := "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
-	_, err := validation.ValidateQueryEvents("", "", "", validID, "", "")
+	_, err := validation.ValidateQueryEvents("", "", "", "", "", validID, "", "")
 	if err != nil {
 		t.Fatalf("unexpected error for valid contractId: %v", err)
 	}
@@ -139,7 +139,7 @@ func TestValidateQueryEvents_InvalidContractID(t *testing.T) {
 		"C123", // too short
 		"cAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", // lowercase c
 	} {
-		_, err := validation.ValidateQueryEvents("", "", "", bad, "", "")
+		_, err := validation.ValidateQueryEvents("", "", "", "", "", bad, "", "")
 		if err == nil {
 			t.Errorf("contractId=%q: expected validation error", bad)
 		} else if err.Field != "contractId" {
@@ -150,7 +150,7 @@ func TestValidateQueryEvents_InvalidContractID(t *testing.T) {
 
 func TestValidateQueryEvents_ValidInputsPassThrough(t *testing.T) {
 	contractID := "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
-	p, err := validation.ValidateQueryEvents("10", "1", "100", contractID, "some-cursor", "")
+	p, err := validation.ValidateQueryEvents("10", "1", "100", "", "", contractID, "some-cursor", "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -179,7 +179,7 @@ func TestValidateQueryEvents_ValidEventType(t *testing.T) {
 		{"SYSTEM", "system"},
 		{"Diagnostic", "diagnostic"},
 	} {
-		p, err := validation.ValidateQueryEvents("", "", "", "", "", tc.input)
+		p, err := validation.ValidateQueryEvents("", "", "", "", "", "", "", tc.input)
 		if err != nil {
 			t.Errorf("event_type=%q: unexpected error: %v", tc.input, err)
 			continue
@@ -192,7 +192,7 @@ func TestValidateQueryEvents_ValidEventType(t *testing.T) {
 
 func TestValidateQueryEvents_InvalidEventType(t *testing.T) {
 	for _, bad := range []string{"unknown", "transfer", "CONTRACT_EVENT", "sys"} {
-		_, err := validation.ValidateQueryEvents("", "", "", "", "", bad)
+		_, err := validation.ValidateQueryEvents("", "", "", "", "", "", "", bad)
 		if err == nil {
 			t.Errorf("event_type=%q: expected validation error", bad)
 		} else if err.Field != "event_type" {
@@ -202,7 +202,7 @@ func TestValidateQueryEvents_InvalidEventType(t *testing.T) {
 }
 
 func TestValidateQueryEvents_AbsentEventTypeReturnsAll(t *testing.T) {
-	p, err := validation.ValidateQueryEvents("", "", "", "", "", "")
+	p, err := validation.ValidateQueryEvents("", "", "", "", "", "", "", "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -238,5 +238,89 @@ func TestValidateEventID_InvalidFormats(t *testing.T) {
 		if err := validation.ValidateEventID(bad); err == nil {
 			t.Errorf("expected error for invalid UUID %q", bad)
 		}
+	}
+}
+
+// ── from/to time range (#1003) ───────────────────────────────────────────────
+
+func TestValidateQueryEvents_ValidTimeRange(t *testing.T) {
+	p, err := validation.ValidateQueryEvents("", "", "", "2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z", "", "", "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if p.TimeFrom == nil || p.TimeTo == nil {
+		t.Fatal("want TimeFrom/TimeTo set")
+	}
+	if p.LedgerFrom != nil || p.LedgerTo != nil {
+		t.Error("want ledger bounds left nil when from/to is used")
+	}
+}
+
+func TestValidateQueryEvents_TimeRangeRequiresBothSides(t *testing.T) {
+	_, err := validation.ValidateQueryEvents("", "", "", "2024-01-01T00:00:00Z", "", "", "", "")
+	if err == nil {
+		t.Fatal("expected validation error for from without to")
+	}
+	if err.Field != "from" {
+		t.Errorf("wrong field %q, want \"from\"", err.Field)
+	}
+
+	_, err = validation.ValidateQueryEvents("", "", "", "", "2024-01-01T00:00:00Z", "", "", "")
+	if err == nil {
+		t.Fatal("expected validation error for to without from")
+	}
+	if err.Field != "from" {
+		t.Errorf("wrong field %q, want \"from\"", err.Field)
+	}
+}
+
+func TestValidateQueryEvents_TimeRangeRejectsLedgerRangeCombination(t *testing.T) {
+	_, err := validation.ValidateQueryEvents("", "1", "100", "2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z", "", "", "")
+	if err == nil {
+		t.Fatal("expected validation error when from/to is combined with ledgerFrom/ledgerTo")
+	}
+	if err.Field != "from" {
+		t.Errorf("wrong field %q, want \"from\"", err.Field)
+	}
+}
+
+func TestValidateQueryEvents_TimeRangeAtCap_Accepted(t *testing.T) {
+	from := "2024-01-01T00:00:00Z"
+	to := "2024-01-08T00:00:00Z" // exactly MaxEventsTimeRange (7 days) later
+	_, err := validation.ValidateQueryEvents("", "", "", from, to, "", "", "")
+	if err != nil {
+		t.Fatalf("unexpected error for a time range exactly at the cap: %v", err)
+	}
+}
+
+func TestValidateQueryEvents_TimeRangeOverCap_Rejected(t *testing.T) {
+	from := "2024-01-01T00:00:00Z"
+	to := "2024-01-08T00:00:01Z" // one second over MaxEventsTimeRange
+	_, err := validation.ValidateQueryEvents("", "", "", from, to, "", "", "")
+	if err == nil {
+		t.Fatal("expected validation error for a time range one second over the cap")
+	}
+	if err.Field != "to" {
+		t.Errorf("wrong field %q, want \"to\"", err.Field)
+	}
+}
+
+func TestValidateQueryEvents_TimeRangeToBeforeFrom_Rejected(t *testing.T) {
+	_, err := validation.ValidateQueryEvents("", "", "", "2024-01-02T00:00:00Z", "2024-01-01T00:00:00Z", "", "", "")
+	if err == nil {
+		t.Fatal("expected validation error for to before from")
+	}
+	if err.Field != "to" {
+		t.Errorf("wrong field %q, want \"to\"", err.Field)
+	}
+}
+
+func TestValidateQueryEvents_TimeRangeInvalidRFC3339_Rejected(t *testing.T) {
+	_, err := validation.ValidateQueryEvents("", "", "", "not-a-timestamp", "2024-01-02T00:00:00Z", "", "", "")
+	if err == nil {
+		t.Fatal("expected validation error for a malformed from timestamp")
+	}
+	if err.Field != "from" {
+		t.Errorf("wrong field %q, want \"from\"", err.Field)
 	}
 }

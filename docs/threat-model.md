@@ -128,6 +128,7 @@ Key implications:
 | 13 | Connection-string credentials leaking into logs on a DB/Redis error | DSN userinfo redaction applied to logged connection errors | `services/api/main.go` (`redactConnErr`, issue #305) |
 | 14 | Malicious or compromised Soroban RPC endpoint feeding fabricated event data | RPC failover across configured endpoints (`RPC_FAILOVER_THRESHOLD`), defensive parsing of RPC responses; cross-endpoint response validation is not yet implemented (see "Open gaps" below) | `crates/indexer` |
 | 15 | SSRF via a registered webhook target URL | Not yet enforced at the application layer — see "Open gaps" | `services/api/webhooks.go` |
+| 16 | A testnet-scoped API key reading mainnet (or any other network's) live events by subscribing to `/ws` or a GraphQL subscription naming a mainnet contract id | REST reads, SSE and gRPC `StreamEvents` already scoped delivery to the authenticated key's network; `/ws` and GraphQL subscriptions did not apply the same check and have been fixed to match (issue #1005) | `services/api/ws/hub.go`, `handler.go`, `graphql.go` |
 
 ## Open Gaps (Known, Not Yet Mitigated)
 

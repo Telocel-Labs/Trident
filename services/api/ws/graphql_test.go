@@ -399,7 +399,7 @@ func TestGQLHandler_AuthAndDeliver(t *testing.T) {
 
 	// Broadcast an event from the hub.
 	event := []byte(`{"id":"evt1","contract_id":"CTEST","transaction_hash":"tx1","topics":["transfer"]}`)
-	hub.Broadcast("CTEST", event)
+	hub.Broadcast("", "CTEST", "", event)
 
 	// Expect a next message.
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -532,9 +532,9 @@ func TestGQLHandler_Topic0Filter(t *testing.T) {
 	}
 
 	// Broadcast event with non-matching topic — must be filtered.
-	hub.Broadcast("CF", []byte(`{"id":"e0","contract_id":"CF","topics":["ignored"]}`))
+	hub.Broadcast("", "CF", "", []byte(`{"id":"e0","contract_id":"CF","topics":["ignored"]}`))
 	// Broadcast event with matching topic — must arrive.
-	hub.Broadcast("CF", []byte(`{"id":"e1","contract_id":"CF","topics":["wanted"]}`))
+	hub.Broadcast("", "CF", "", []byte(`{"id":"e1","contract_id":"CF","topics":["wanted"]}`))
 
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	msg := readGQLFrame(t, r)
@@ -641,7 +641,7 @@ func TestGQLHandler_TwoSubscriptionsOneSendPerEvent(t *testing.T) {
 	}
 
 	// Broadcast to only sub-a's contract; sub-b must not receive it.
-	hub.Broadcast("sub-a-contract", []byte(`{"id":"only-a","contract_id":"sub-a-contract","topics":[]}`))
+	hub.Broadcast("", "sub-a-contract", "", []byte(`{"id":"only-a","contract_id":"sub-a-contract","topics":[]}`))
 
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	msg := readGQLFrame(t, r)
