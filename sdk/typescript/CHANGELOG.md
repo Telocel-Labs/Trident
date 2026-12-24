@@ -31,6 +31,25 @@ Given a version `MAJOR.MINOR.PATCH`:
 
 ## [Unreleased]
 
+### Added
+
+- `getContractSpec`, `getTokenMetadata`, `getContractStorage`,
+  `getContractStorageHistory` (with an auto-paginating
+  `iterContractStorageHistory`), and `getContractEventSchema` — typed
+  directly from the generated OpenAPI models, with client-side `contractId`
+  format validation matching the server's rule (issue #1019).
+- `getUsage(params?)`, `client.lastRateLimit` (updated after every REST
+  response that carries `X-RateLimit-*` headers), an `onRateLimit` /
+  `rateLimitWarnThreshold` client-config pair for proactive low-quota
+  callbacks, and a `rateLimit` field on `TridentApiError` for 429 responses
+  (issue #1020). Browser code can't read these headers until #951 ships
+  `Access-Control-Expose-Headers` — see the README.
+- `callContract(contractId, fn, args)` — a read-only contract invocation via
+  Soroban RPC's simulateTransaction proxy, and `scv.*` argument-encoding
+  helpers (`u32`, `i128`, `address`, `symbol`, `string`, `bytes`, `vec`,
+  `map`) built on the official `@stellar/stellar-sdk`, added as an optional
+  peer dependency (issue #1021).
+
 ### Fixed
 
 - `queryEvents({ eventType })` now filters results. The API ignored the

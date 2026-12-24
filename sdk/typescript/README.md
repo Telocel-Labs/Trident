@@ -190,6 +190,166 @@ subscribeToContract(params: SubscribeToContractParams): Subscription
 
 ---
 
+## Contract information
+
+Every method below validates `contractId` client-side (the same `C…` 56-char
+strkey rule the API enforces) and throws `TridentError` with code
+`INVALID_ARGUMENT` before making a request if it's malformed. Responses are
+typed directly from the generated OpenAPI models — see [TypeScript
+Types](#typescript-types).
+
+### `client.getContractSpec(contractId)`
+
+Fetch a contract's parsed spec and detected standard interfaces.
+
+```typescript
+const spec = await client.getContractSpec("CABC...");
+console.log(spec.contract_type, spec.interfaces, spec.functions);
+```
+
+### `client.getTokenMetadata(contractId)`
+
+Fetch SEP-41 token metadata. `is_token` is `false` (not a 404) for a
+contract that resolved but isn't a token.
+
+```typescript
+const meta = await client.getTokenMetadata("CABC...");
+if (meta.is_token) {
+  console.log(meta.name, meta.symbol, meta.decimals);
+}
+```
+
+### `client.getContractStorage(contractId)`
+
+Fetch the latest known value per storage key.
+
+```typescript
+const storage = await client.getContractStorage("CABC...");
+for (const entry of storage.values) {
+  console.log(entry.key, entry.value, entry.ledger_sequence);
+}
+```
+
+### `client.getContractStorageHistory(contractId, params)`
+
+Fetch recorded changes for one storage key, oldest first, cursor-paginated.
+
+```typescript
+const page = await client.getContractStorageHistory("CABC...", { key: "balance" });
+console.log(page.values, page.has_more, page.next_cursor);
+```
+
+### `client.iterContractStorageHistory(contractId, params)`
+
+Auto-paginating async iterator over `getContractStorageHistory`, following
+every page until `has_more` is `false`:
+
+```typescript
+for await (const entry of client.iterContractStorageHistory("CABC...", { key: "balance" })) {
+  console.log(entry.value);
+}
+```
+
+### `client.getContractEventSchema(contractId)`
+
+Fetch the observed event-name/field schema registry for a contract.
+
+```typescript
+const schema = await client.getContractEventSchema("CABC...");
+for (const event of schema.events) {
+  console.log(event.event_name, event.fields);
+}
+```
+
+---
+
+## Quotas & Rate Limits
+
+Every REST response carries `X-RateLimit-Limit`, `X-RateLimit-Remaining`
+and `X-RateLimit-Reset` (Unix seconds). The SDK records the most recent
+values and can warn you proactively before you hit `429`:
+
+```typescript
+const client = new TridentClient({
+  apiUrl: "...",
+  apiKey: "...",
+  network: "mainnet",
+  rateLimitWarnThreshold: 10, // call onRateLimit once remaining <= 10
+  onRateLimit: (info, threshold) => {
+    console.warn(`only ${info.remaining} requests left (warned at <= ${threshold})`);
+  },
+});
+
+await client.queryEvents({});
+console.log(client.lastRateLimit); // { limit, remaining, reset } | null
+```
+
+On a `429`, the same values are attached to the thrown error:
+
+```typescript
+try {
+  await client.queryEvents({});
+} catch (err) {
+  if (err instanceof TridentApiError && err.status === 429) {
+    console.log(err.rateLimit?.reset);
+  }
+}
+```
+
+`getUsage(params?)` fetches the authenticated key's own rollup (defaults to
+the last 30 days):
+
+```typescript
+const usage = await client.getUsage({ from: "2024-01-01T00:00:00Z" });
+console.log(usage.total_requests, usage.total_errors, usage.days);
+```
+
+Requires a DB-backed API key; a legacy env-hash key gets `TridentApiError`
+with status `501` (no key id to key the rollup on).
+
+**Browser caveat:** these headers are not readable from browser JavaScript
+until issue #951 ships `Access-Control-Expose-Headers` on the API's CORS
+response — until then, `lastRateLimit`/`onRateLimit`/the `429` error's
+`rateLimit` field only populate in server-side (Node) usage of this SDK.
+
+---
+
+## Calling Contracts Read-Only
+
+`callContract` invokes a contract function through Soroban RPC's
+`simulateTransaction` without ever submitting to the network — useful for
+reading state without running your own RPC. Requires the optional peer
+dependency `@stellar/stellar-sdk` (`npm install @stellar/stellar-sdk`) for
+the `scv` argument helpers; `callContract` itself needs no extra install
+if you already have base64 XDR args.
+
+```typescript
+import { scv } from "@trident-indexer/sdk";
+
+const result = await client.callContract("CABC...", "balance", [
+  await scv.address("GABC..."),
+]);
+
+if (result.success) {
+  console.log(result.result); // decoded return value
+} else {
+  console.log(result.error); // simulation failure, e.g. a contract trap
+}
+```
+
+`scv` helpers (each returns `Promise<string>`, a base64-encoded XDR
+`ScVal`): `u32(n)`, `i128(bigint | number | string)`, `address(strkey)`,
+`symbol(s)`, `string(s)`, `bytes(Uint8Array)`, `vec(items: string[])`,
+`map(entries: [string, string][])`. `vec`/`map` take other `scv.*` results
+as their items/entries.
+
+`callContract` validates `contractId` (same rule as the [Contract
+information](#contract-information) methods), a non-empty `fn`, and a
+32-argument cap, raising `TridentError` with code `INVALID_ARGUMENT`
+before making a request.
+
+---
+
 ## Error Handling
 
 All methods throw `TridentError` on failure. Branch on `error.code` to handle specific cases:

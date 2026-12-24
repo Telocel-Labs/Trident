@@ -108,6 +108,23 @@ event arrives; `onEvent` fires on every event in addition to `lastEvent`
 updating, for callers that need side effects rather than a render-driven
 value.
 
+### `useContractMetadata(contractId)`
+
+Fetches SEP-41 token metadata for a contract via the TypeScript SDK's
+`getTokenMetadata` (issue #1019). Fetches on mount and whenever `contractId`
+changes.
+
+```tsx
+const { metadata, isLoading, error, refresh } = useContractMetadata("CABC...");
+if (metadata?.is_token) {
+  console.log(metadata.name, metadata.symbol, metadata.decimals);
+}
+```
+
+Returns `{ metadata, isLoading, error, refresh }` — `isLoading` is `true`
+only while a fetch is actually in flight (issue #955's fixed semantics),
+and `refresh()` triggers a manual re-fetch.
+
 ### Re-exported types
 
 `SorobanEvent`, `QueryEventsParams`, and `TridentClientConfig` are

@@ -93,6 +93,45 @@ at most. If the key lookup fails for infrastructure reasons the API returns
 
 ---
 
+## Scopes
+
+Every database-backed key carries a set of scopes (issue #1022) restricting
+which routes it may call. A key that only needs to read indexed events, for
+example, should never also be able to create a webhook or call a contract.
+
+| Scope | Grants |
+|---|---|
+| `events:read` | `GET /v1/events`, `POST /v1/events/batch`, `GET /v1/events/{id}` |
+| `streams:read` | `GET /v1/events/stream` |
+| `contracts:read` | `GET /v1/contracts/{id}/events/schema`, `/spec`, `/metadata`, `/storage`, `/storage/history`, `GET /v1/stats/contracts` |
+| `contracts:call` | `POST /v1/contracts/{id}/call` |
+| `webhooks:read` | `GET /v1/webhooks`, `GET /v1/webhooks/{id}/deliveries`, `GET /v1/webhooks/{id}/dead-letters` |
+| `webhooks:write` | `POST /v1/webhooks`, `POST /v1/webhooks/{id}/rotate-secret`, `DELETE /v1/webhooks/{id}`, `PATCH /v1/webhooks/{id}/pause`, `PATCH /v1/webhooks/{id}/resume`, `POST /v1/webhooks/{id}/dead-letters/{deliveryId}/replay` |
+| `usage:read` | `GET /v1/usage` |
+
+`/v1/health`, `/v1/ready`, `/v1/version` and `/v1/stats/indexer` require no
+scope. The admin surface (`/v1/admin/*`, `/v1/api-keys*`) is gated entirely by
+the separate `X-Admin-Key` secret, not by a tenant key's scopes.
+
+Pass `scopes` as an array on `POST /v1/api-keys` to restrict a new key;
+omitting it (or sending an empty list) grants every scope. `PATCH
+/v1/api-keys/{id}` with a `scopes` array replaces the set, taking effect
+immediately — the cached auth entry is evicted the same way an `expires_at`
+change is. `POST /v1/api-keys/{id}/rotate` carries the existing key's scopes
+over to the replacement unchanged. A request for a route whose scope the key
+does not hold gets `403 FORBIDDEN` naming the missing scope.
+
+Every key that existed before this shipped was backfilled to every scope
+(migration `0046`), so upgrading does not change behavior for an existing
+key — only a key created or updated afterward can be restricted.
+
+**Known gap:** scope enforcement is wired into the REST surface. The
+WebSocket (`/ws`) and GraphQL (`/graphql`) transports authenticate against
+the same scoped keys, but do not yet check scopes at connection time — a
+read-only key can still open either transport. Tracked as follow-up work.
+
+---
+
 ## Phase 1 vs Phase 2 Architecture
 
 - **Phase 1 (Environment Variables)**: Static single or multi-key authentication via `API_KEY` / `API_KEY_HASHES` environment variables. Ideal for standalone or single-tenant deployments.

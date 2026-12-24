@@ -12,6 +12,7 @@ import {
   sleep,
 } from "./retry.js";
 import type { RetryConfig } from "./retry.js";
+import type { components } from "./api-types.gen.js";
 
 export { TridentError, TridentApiError } from "./errors.js";
 export type { TridentErrorCode } from "./errors.js";
@@ -27,6 +28,8 @@ export {
   verifySignature,
   WebhookVerificationError,
 } from "./webhook.js";
+export { scv } from "./scv.js";
+export type { LargeIntInput } from "./scv.js";
 
 // ---------------------------------------------------------------------------
 // Config
@@ -82,6 +85,37 @@ export interface TridentClientConfig {
    * indefinitely. Defaults to {@link DEFAULT_TIMEOUT_MS}.
    */
   timeoutMs?: number | false;
+  /**
+   * Called after every REST response that carries `X-RateLimit-*` headers,
+   * whenever `remaining` is at or below `threshold` (issue #1020). Fires on
+   * both success and 429 responses — this is a proactive low-quota signal,
+   * not an error handler. Defaults to no threshold (never called).
+   */
+  onRateLimit?: (info: RateLimitInfo, threshold: number) => void;
+  /** Remaining-requests threshold for {@link onRateLimit}. Defaults to 0 (never fires) when `onRateLimit` is set without one — pass an explicit value to actually get proactive warnings. */
+  rateLimitWarnThreshold?: number;
+}
+
+/**
+ * The last seen `X-RateLimit-*` values from a REST response (issue #1020).
+ * `reset` is a Unix timestamp (seconds), matching the header's wire format.
+ */
+export interface RateLimitInfo {
+  limit: number;
+  remaining: number;
+  reset: number;
+}
+
+function parseRateLimitHeaders(headers: Headers): RateLimitInfo | null {
+  const limit = headers.get("x-ratelimit-limit");
+  const remaining = headers.get("x-ratelimit-remaining");
+  const reset = headers.get("x-ratelimit-reset");
+  if (limit === null || remaining === null || reset === null) return null;
+  const parsed = { limit: Number(limit), remaining: Number(remaining), reset: Number(reset) };
+  if (!Number.isFinite(parsed.limit) || !Number.isFinite(parsed.remaining) || !Number.isFinite(parsed.reset)) {
+    return null;
+  }
+  return parsed;
 }
 
 /** Per-call options accepted by {@link TridentClient.queryEvents} and {@link TridentClient.getEventById}. */
@@ -95,6 +129,58 @@ export interface RequestOptions {
 // ---------------------------------------------------------------------------
 // Domain types
 // ---------------------------------------------------------------------------
+
+// Issue #1019: same rule services/api/validation/validators.go#ValidateContractID
+// enforces server-side (regexp.MustCompile(`^C[A-Z2-7]{55}$`)) — kept in sync
+// manually, since there's no generated-model equivalent for a strkey pattern.
+const CONTRACT_ID_RE = /^C[A-Z2-7]{55}$/;
+
+/** Throws `TridentError` with code `INVALID_ARGUMENT` for a malformed contract id. */
+function validateContractId(contractId: string): void {
+  if (!CONTRACT_ID_RE.test(contractId)) {
+    throw new TridentError(
+      "INVALID_ARGUMENT",
+      `contractId must be a valid Stellar contract address (C… strkey, 56 characters), got ${JSON.stringify(contractId)}`,
+    );
+  }
+}
+
+// Passthrough schemas: the response shapes are already fully typed by the
+// generated OpenAPI models (api-types.gen.ts), so these only give fetchJSON
+// something to call .parse() on — they intentionally re-declare no fields,
+// per issue #1019's "no hand-written duplicates" requirement.
+function passthroughSchema<T>(): z.ZodType<T> {
+  return z.custom<T>(() => true);
+}
+
+type UsageResponse = components["schemas"]["UsageResponse"];
+type ContractCallResponse = components["schemas"]["ContractCallResponse"];
+
+// Issue #1021: callContract's 32-arg cap mirrors
+// services/api/handlers/contract_call.go's contractCallMaxArgs exactly —
+// the server enforces the same limit, so this just fails fast client-side.
+const CONTRACT_CALL_MAX_ARGS = 32;
+
+export interface GetUsageParams {
+  /** Window start (RFC 3339); defaults to 30 days before `to`. */
+  from?: string;
+  /** Window end (RFC 3339); defaults to now. */
+  to?: string;
+}
+
+type ContractSpecResponse = components["schemas"]["ContractSpecResponse"];
+type TokenMetadataResponse = components["schemas"]["TokenMetadataResponse"];
+type ContractStorageResponse = components["schemas"]["ContractStorageResponse"];
+type ContractStorageHistoryResponse = components["schemas"]["ContractStorageHistoryResponse"];
+type ContractEventSchemaResponse = components["schemas"]["ContractEventSchemaResponse"];
+
+export interface GetContractStorageHistoryParams {
+  /** Storage key to fetch history for, as returned by the storage/spec endpoints. */
+  key: string;
+  limit?: number;
+  /** Opaque pagination cursor from a previous response's next_cursor. */
+  cursor?: string;
+}
 
 export const EventTypeSchema = z.enum(["contract", "system", "diagnostic"]);
 export type EventType = z.infer<typeof EventTypeSchema>;
@@ -215,6 +301,13 @@ export class TridentClient {
   private readonly transport: "rest" | "graphql";
   private graphqlTransport?: any; // Lazy-loaded GraphQL transport
 
+  /**
+   * The last seen `X-RateLimit-*` values from any REST response (issue
+   * #1020), or `null` before the first response. Not browser-readable
+   * until #951 ships `Access-Control-Expose-Headers` — see the SDK README.
+   */
+  lastRateLimit: RateLimitInfo | null = null;
+
   constructor(config: TridentClientConfig) {
     this.config = config;
     this.apiUrl = resolveApiUrl(config.apiUrl);
@@ -290,6 +383,19 @@ export class TridentClient {
         if (timer !== undefined) clearTimeout(timer);
       }
 
+      // Capture X-RateLimit-* on every response, success or error (issue
+      // #1020) — res.headers is always present on a real fetch Response;
+      // only the test suite's hand-rolled mock objects may omit it.
+      const rateLimit =
+        typeof res.headers?.get === "function" ? parseRateLimitHeaders(res.headers) : null;
+      if (rateLimit) {
+        this.lastRateLimit = rateLimit;
+        const threshold = this.config.rateLimitWarnThreshold ?? 0;
+        if (this.config.onRateLimit && rateLimit.remaining <= threshold) {
+          this.config.onRateLimit(rateLimit, threshold);
+        }
+      }
+
       if (!res.ok) {
         if (retryCfg && isRetryableStatus(res.status) && attempt < maxAttempts) {
           const retryAfterMs = parseRetryAfterMs(res.headers?.get?.("retry-after"));
@@ -303,6 +409,7 @@ export class TridentClient {
         const body = await res.text().catch(() => "");
         const apiError = parseApiError(res.status, body);
         apiError.attempts = attempt;
+        if (rateLimit) apiError.rateLimit = rateLimit;
         throw apiError;
       }
 
@@ -312,6 +419,63 @@ export class TridentClient {
 
       return schema.parse(json);
     }
+  }
+
+  /**
+   * POST helper for the one write-shaped-but-read-only REST call this SDK
+   * makes (callContract's simulateTransaction proxy). No retry loop:
+   * simulation isn't necessarily idempotent-safe to blindly retry on every
+   * transient failure the way a GET is, so a caller that wants retries
+   * wraps the call itself.
+   */
+  private async postJSON<T>(
+    url: string,
+    body: unknown,
+    schema: z.ZodType<T>,
+    timeoutOverride?: number | false,
+  ): Promise<T> {
+    const timeoutMs = resolveTimeoutMs(timeoutOverride, this.config.timeoutMs);
+    const controller = timeoutMs === false ? undefined : new AbortController();
+    const timer =
+      controller === undefined ? undefined : setTimeout(() => controller.abort(), timeoutMs as number);
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: "POST",
+        headers: this.headers,
+        body: JSON.stringify(body),
+        signal: controller?.signal,
+      });
+    } catch (cause) {
+      const timedOut = controller?.signal.aborted === true;
+      throw timedOut
+        ? new TridentError("TIMEOUT", `Request timed out after ${timeoutMs}ms`, cause)
+        : new TridentError("INTERNAL", "Network request failed", cause);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+
+    const rateLimit =
+      typeof res.headers?.get === "function" ? parseRateLimitHeaders(res.headers) : null;
+    if (rateLimit) {
+      this.lastRateLimit = rateLimit;
+      const threshold = this.config.rateLimitWarnThreshold ?? 0;
+      if (this.config.onRateLimit && rateLimit.remaining <= threshold) {
+        this.config.onRateLimit(rateLimit, threshold);
+      }
+    }
+
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      const apiError = parseApiError(res.status, text);
+      if (rateLimit) apiError.rateLimit = rateLimit;
+      throw apiError;
+    }
+
+    const json: unknown = await res.json().catch((cause: unknown) => {
+      throw new TridentError("INTERNAL", "Failed to parse response JSON", cause);
+    });
+    return schema.parse(json);
   }
 
   private async getGraphQLTransport() {
@@ -426,6 +590,158 @@ export class TridentClient {
     const url = `${this.config.apiUrl}/v1/events/${encodeURIComponent(params.id)}`;
     const apiEvent = await this.fetchJSON(url, ApiEventSchema, options?.retry, options?.timeoutMs);
     return apiEventToSorobanEvent(apiEvent);
+  }
+
+  /**
+   * Fetch the authenticated key's own usage rollup for an optional
+   * `[from, to)` window (issue #1020); defaults to the last 30 days.
+   * Requires a DB-backed API key — a legacy env-hash key gets
+   * `TridentApiError` with status 501.
+   */
+  async getUsage(
+    params?: GetUsageParams,
+    options?: RequestOptions,
+  ): Promise<UsageResponse> {
+    const qs = new URLSearchParams();
+    if (params?.from) qs.set("from", params.from);
+    if (params?.to) qs.set("to", params.to);
+    const query = qs.toString();
+    const url = `${this.apiUrl}/v1/usage${query ? `?${query}` : ""}`;
+    return this.fetchJSON(url, passthroughSchema<UsageResponse>(), options?.retry, options?.timeoutMs);
+  }
+
+  /**
+   * Invoke a contract function read-only, via Soroban RPC's
+   * simulateTransaction (issue #1021) — never submits to the network.
+   *
+   * `args` are base64-encoded XDR ScVal strings; build them with the `scv`
+   * helpers (`scv.u32`, `scv.address`, …), which each return a `Promise<string>`
+   * since they lazily load the optional `@stellar/stellar-sdk` peer
+   * dependency — `await Promise.all(args.map(...))` before calling this.
+   *
+   * `success: false` in the response (still HTTP 200) means the simulation
+   * itself reported a failure (e.g. a contract trap) — it is returned as
+   * data, not thrown, so callers can inspect `result.error` without a
+   * try/catch; only an HTTP-level failure (4xx/5xx) throws `TridentApiError`.
+   */
+  async callContract(
+    contractId: string,
+    fn: string,
+    args: string[] = [],
+    options?: RequestOptions,
+  ): Promise<ContractCallResponse> {
+    validateContractId(contractId);
+    const trimmedFn = fn.trim();
+    if (trimmedFn === "") {
+      throw new TridentError("INVALID_ARGUMENT", "fn must be a non-empty function name");
+    }
+    if (args.length > CONTRACT_CALL_MAX_ARGS) {
+      throw new TridentError(
+        "INVALID_ARGUMENT",
+        `maximum ${CONTRACT_CALL_MAX_ARGS} args per call, got ${args.length}`,
+      );
+    }
+    const url = `${this.apiUrl}/v1/contracts/${encodeURIComponent(contractId)}/call`;
+    return this.postJSON(
+      url,
+      { function: trimmedFn, args },
+      passthroughSchema<ContractCallResponse>(),
+      options?.timeoutMs,
+    );
+  }
+
+  /**
+   * Fetch a contract's parsed spec and detected standard interfaces.
+   *
+   * Throws `TridentError` with code `INVALID_ARGUMENT` for a malformed
+   * `contractId`, or `TridentApiError` with status 404 if the contract has
+   * not been indexed.
+   */
+  async getContractSpec(
+    contractId: string,
+    options?: RequestOptions,
+  ): Promise<ContractSpecResponse> {
+    validateContractId(contractId);
+    const url = `${this.apiUrl}/v1/contracts/${encodeURIComponent(contractId)}/spec`;
+    return this.fetchJSON(url, passthroughSchema<ContractSpecResponse>(), options?.retry, options?.timeoutMs);
+  }
+
+  /**
+   * Fetch SEP-41 token metadata for a contract. `is_token` is false (rather
+   * than a 404) for a contract that resolved but isn't a token.
+   */
+  async getTokenMetadata(
+    contractId: string,
+    options?: RequestOptions,
+  ): Promise<TokenMetadataResponse> {
+    validateContractId(contractId);
+    const url = `${this.apiUrl}/v1/contracts/${encodeURIComponent(contractId)}/metadata`;
+    return this.fetchJSON(url, passthroughSchema<TokenMetadataResponse>(), options?.retry, options?.timeoutMs);
+  }
+
+  /** Fetch the latest known value per storage key for a contract. */
+  async getContractStorage(
+    contractId: string,
+    options?: RequestOptions,
+  ): Promise<ContractStorageResponse> {
+    validateContractId(contractId);
+    const url = `${this.apiUrl}/v1/contracts/${encodeURIComponent(contractId)}/storage`;
+    return this.fetchJSON(url, passthroughSchema<ContractStorageResponse>(), options?.retry, options?.timeoutMs);
+  }
+
+  /**
+   * Fetch recorded changes for one storage key, oldest first, cursor-paginated.
+   * Pass the returned `next_cursor` back as `params.cursor` for the next page.
+   */
+  async getContractStorageHistory(
+    contractId: string,
+    params: GetContractStorageHistoryParams,
+    options?: RequestOptions,
+  ): Promise<ContractStorageHistoryResponse> {
+    validateContractId(contractId);
+    const qs = new URLSearchParams({ key: params.key });
+    if (params.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params.cursor) qs.set("cursor", params.cursor);
+    const url = `${this.apiUrl}/v1/contracts/${encodeURIComponent(contractId)}/storage/history?${qs.toString()}`;
+    return this.fetchJSON(url, passthroughSchema<ContractStorageHistoryResponse>(), options?.retry, options?.timeoutMs);
+  }
+
+  /**
+   * Auto-paginating async iterator over {@link getContractStorageHistory}.
+   * Stops when the server reports `has_more === false`. Fetches at most
+   * `options.maxPages` pages (default {@link DEFAULT_MAX_PAGES}); if that
+   * limit is reached while more results remain, throws `TridentError` with
+   * code `ITERATION_LIMIT`, matching {@link iterEvents}'s contract.
+   */
+  async *iterContractStorageHistory(
+    contractId: string,
+    params: GetContractStorageHistoryParams,
+    options?: IterEventsOptions,
+  ): AsyncIterable<ContractStorageHistoryResponse["values"][number]> {
+    const maxPages = options?.maxPages ?? 100;
+    let cursor = params.cursor;
+    for (let page = 0; ; page++) {
+      if (page >= maxPages) {
+        throw new TridentError(
+          "ITERATION_LIMIT",
+          `iterContractStorageHistory exceeded maxPages=${maxPages} while more results remained`,
+        );
+      }
+      const resp = await this.getContractStorageHistory(contractId, { ...params, cursor });
+      for (const v of resp.values) yield v;
+      if (!resp.has_more || !resp.next_cursor) return;
+      cursor = resp.next_cursor;
+    }
+  }
+
+  /** Fetch the observed event-name/field schema registry for a contract. */
+  async getContractEventSchema(
+    contractId: string,
+    options?: RequestOptions,
+  ): Promise<ContractEventSchemaResponse> {
+    validateContractId(contractId);
+    const url = `${this.apiUrl}/v1/contracts/${encodeURIComponent(contractId)}/events/schema`;
+    return this.fetchJSON(url, passthroughSchema<ContractEventSchemaResponse>(), options?.retry, options?.timeoutMs);
   }
 
   /**

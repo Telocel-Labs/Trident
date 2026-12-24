@@ -7,6 +7,7 @@ type contextKey string
 const (
 	contextKeyAPIKeyID contextKey = "api_key_id"
 	contextKeyNetwork  contextKey = "network"
+	contextKeyScopes   contextKey = "scopes"
 )
 
 // LegacyEnvKeyID is the sentinel APIKeyIDFromContext value attached to a
@@ -57,6 +58,25 @@ func NetworkFromContext(ctx context.Context) string {
 // middleware.
 func WithNetwork(ctx context.Context, network string) context.Context {
 	return context.WithValue(ctx, contextKeyNetwork, network)
+}
+
+// ScopesFromContext returns the authenticated API key's granted scopes
+// (issue #1022). Empty (nil) for an unauthenticated request or one
+// authenticated via the legacy env-var path, which predates scopes and
+// carries none — RequireScope therefore rejects every scoped route for a
+// legacy key; only DB-backed keys (which were all backfilled to every
+// scope by migration 0048) can hold scopes at all.
+func ScopesFromContext(ctx context.Context) []string {
+	v, _ := ctx.Value(contextKeyScopes).([]string)
+	return v
+}
+
+// WithScopes attaches an authenticated key's granted scopes to ctx for
+// ScopesFromContext to retrieve downstream. Set by NewDBAuth on successful
+// DB-backed authentication; exported so a test can simulate an
+// authenticated, scoped request without driving the whole auth middleware.
+func WithScopes(ctx context.Context, scopes []string) context.Context {
+	return context.WithValue(ctx, contextKeyScopes, scopes)
 }
 
 // requestLogState is a mutable holder for request facts that are only known

@@ -39,12 +39,12 @@ or loses endpoint coverage, update the relevant row here in the same PR.
 | `GET /v1/events/{id}` | Yes | wraps TS | Yes | Yes | Yes |
 | `GET /v1/events/stream` (SSE) | | | | Yes | Yes |
 | `POST /v1/events/batch` | | | | | Yes |
-| `GET /v1/contracts/{id}/events/schema` | | | | | |
-| `GET /v1/contracts/{id}/spec` | | | | | |
-| `GET /v1/contracts/{id}/metadata` | | | | | |
-| `GET /v1/contracts/{id}/storage` | | | | | |
-| `GET /v1/contracts/{id}/storage/history` | | | | | |
-| `POST /v1/contracts/{id}/call` | | | | | |
+| `GET /v1/contracts/{id}/events/schema` | Yes | wraps TS | | | |
+| `GET /v1/contracts/{id}/spec` | Yes | wraps TS | | | |
+| `GET /v1/contracts/{id}/metadata` | Yes | wraps TS | | | |
+| `GET /v1/contracts/{id}/storage` | Yes | wraps TS | | | |
+| `GET /v1/contracts/{id}/storage/history` | Yes | wraps TS | | | |
+| `POST /v1/contracts/{id}/call` | Yes | wraps TS | | | |
 | `GET /v1/stats/indexer` | | | | Yes | Yes |
 | `GET /v1/stats/contracts` | | | | Yes | |
 | `POST /v1/api-keys` | | | | | |
@@ -52,7 +52,7 @@ or loses endpoint coverage, update the relevant row here in the same PR.
 | `PATCH /v1/api-keys/{id}` | | | | | |
 | `DELETE /v1/api-keys/{id}` | | | | | |
 | `POST /v1/api-keys/{id}/rotate` | | | | | |
-| `GET /v1/usage` | | | | | |
+| `GET /v1/usage` | Yes | wraps TS | | | |
 | `GET /v1/admin/db` | | | | | |
 | `GET /v1/admin/keys/{id}/usage` | | | | | |
 | `GET /v1/admin/keys/{id}/usage-rollup` | | | | | |

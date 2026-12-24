@@ -70,21 +70,21 @@ type apiKeyQuerier interface {
 // (REST, WebSocket, GraphQL). It returns pgx.ErrNoRows for an unknown or
 // revoked key, errAPIKeyExpired for an expired one, and any other error
 // unchanged so callers can treat it as an infrastructure failure.
-func lookupAPIKey(ctx context.Context, db apiKeyQuerier, hash string) (id, network string, expiresAt *time.Time, err error) {
+func lookupAPIKey(ctx context.Context, db apiKeyQuerier, hash string) (id, network string, expiresAt *time.Time, scopes []string, err error) {
 	dbCtx, cancel := context.WithTimeout(ctx, authDBQueryTimeout)
 	defer cancel()
 
 	err = db.QueryRow(dbCtx,
-		`SELECT id, network, expires_at FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL`,
+		`SELECT id, network, expires_at, scopes FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL`,
 		hash,
-	).Scan(&id, &network, &expiresAt)
+	).Scan(&id, &network, &expiresAt, &scopes)
 	if err != nil {
-		return "", "", nil, err
+		return "", "", nil, nil, err
 	}
 	if expiresAt != nil && !time.Now().Before(*expiresAt) {
-		return "", "", nil, errAPIKeyExpired
+		return "", "", nil, nil, errAPIKeyExpired
 	}
-	return id, network, expiresAt, nil
+	return id, network, expiresAt, scopes, nil
 }
 
 // authCacheTTLFor caps the auth cache TTL at the time remaining until the
@@ -176,16 +176,18 @@ func authRedisCacheKey(hash string) string {
 	return fmt.Sprintf("apiauth:%s", hash)
 }
 
-// withAuthenticatedKey attaches the authenticated key's id/network to ctx for
-// downstream handlers (contextKeyAPIKeyID/contextKeyNetwork) and, when idStr
-// parses as a UUID, also for the audit log writer (auditLogAPIKeyIDKey) so
-// audit_log.api_key_id — and anything derived from it, like per-key usage
-// rollups — is actually populated for DB-backed keys.
-func withAuthenticatedKey(ctx context.Context, idStr, network string) context.Context {
+// withAuthenticatedKey attaches the authenticated key's id/network/scopes to
+// ctx for downstream handlers (contextKeyAPIKeyID/contextKeyNetwork/
+// contextKeyScopes) and, when idStr parses as a UUID, also for the audit log
+// writer (auditLogAPIKeyIDKey) so audit_log.api_key_id — and anything
+// derived from it, like per-key usage rollups — is actually populated for
+// DB-backed keys.
+func withAuthenticatedKey(ctx context.Context, idStr, network string, scopes []string) context.Context {
 	ctx = WithAPIKeyID(ctx, idStr)
 	if network != "" {
 		ctx = context.WithValue(ctx, contextKeyNetwork, network)
 	}
+	ctx = WithScopes(ctx, scopes)
 	if id, err := uuid.Parse(idStr); err == nil {
 		ctx = WithAuditAPIKeyID(ctx, &id)
 	}
@@ -268,14 +270,18 @@ func NewDBAuth(cfg DBAuthConfig) func(http.Handler) http.Handler {
 			dbHash := sha256KeyHash(key)
 			if cfg.Redis != nil {
 				if cached, err := cfg.Redis.Get(r.Context(), authRedisCacheKey(dbHash)).Result(); err == nil {
-					// Cached value format: "<uuid>:<network>"
-					parts := strings.SplitN(cached, ":", 2)
+					// Cached value format: "<uuid>:<network>:<comma-separated scopes>"
+					parts := strings.SplitN(cached, ":", 3)
 					network := ""
-					if len(parts) == 2 {
+					var scopes []string
+					if len(parts) >= 2 {
 						network = parts[1]
 					}
+					if len(parts) == 3 && parts[2] != "" {
+						scopes = strings.Split(parts[2], ",")
+					}
 					trackUsage(cfg.UsageTrack, parts[0])
-					ctx := withAuthenticatedKey(r.Context(), parts[0], network)
+					ctx := withAuthenticatedKey(r.Context(), parts[0], network, scopes)
 					next.ServeHTTP(w, r.WithContext(ctx))
 					return
 				}
@@ -284,15 +290,15 @@ func NewDBAuth(cfg DBAuthConfig) func(http.Handler) http.Handler {
 			// ── 2. Database lookup ──────────────────────────────────────────
 			dbUnavailable := false
 			if cfg.DB != nil {
-				id, network, expiresAt, err := lookupAPIKey(r.Context(), cfg.DB, dbHash)
+				id, network, expiresAt, scopes, err := lookupAPIKey(r.Context(), cfg.DB, dbHash)
 				if err == nil {
 					// Populate Redis cache so the next request is O(1).
 					if cfg.Redis != nil {
 						cfg.Redis.Set(r.Context(), authRedisCacheKey(dbHash),
-							id+":"+network, authCacheTTLFor(expiresAt))
+							id+":"+network+":"+strings.Join(scopes, ","), authCacheTTLFor(expiresAt))
 					}
 					trackUsage(cfg.UsageTrack, id)
-					ctx := withAuthenticatedKey(r.Context(), id, network)
+					ctx := withAuthenticatedKey(r.Context(), id, network, scopes)
 					next.ServeHTTP(w, r.WithContext(ctx))
 					return
 				}

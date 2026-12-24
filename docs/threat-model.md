@@ -15,7 +15,7 @@ What's worth protecting, roughly in order of blast radius if compromised:
 | Asset | Where it lives | Why it matters |
 |---|---|---|
 | Admin API key (`ADMIN_API_KEY`) | env var, compared in `handlers.requireAdmin` / webhook + contract admin handlers | Full control over API-key issuance, contract registration, and admin stats |
-| Per-consumer API keys | `api_keys` table (hashed, see `services/api/handlers/apikeys.go`); plaintext returned once at creation | Gate read access to indexed event data; tied to a rate-limit tier |
+| Per-consumer API keys | `api_keys` table (hashed, see `services/api/handlers/apikeys.go`); plaintext returned once at creation | Gate read access to indexed event data; tied to a rate-limit tier and a scope set (`services/api/middleware/scopes.go`, issue #1022) that bounds which routes the key may call beyond just "authenticated or not" |
 | Postgres data (events, audit log, api_keys, webhooks) | `postgres` service, reached via pgx (Go) and sqlx (Rust) | Indexed on-chain event data, audit trail, and credentials-adjacent metadata (key hashes, webhook target URLs) |
 | Event/ledger data itself | `soroban_events` table, populated by `crates/indexer` from Soroban RPC | The actual product — integrity (not just confidentiality) matters: a tampered or incomplete event feed misleads every downstream consumer |
 | Webhook target URLs + delivery secrets | `webhooks` table | An attacker who can register a webhook can potentially use Trident as an SSRF launchpad against the target URL's network |
@@ -128,6 +128,7 @@ Key implications:
 | 13 | Connection-string credentials leaking into logs on a DB/Redis error | DSN userinfo redaction applied to logged connection errors | `services/api/main.go` (`redactConnErr`, issue #305) |
 | 14 | Malicious or compromised Soroban RPC endpoint feeding fabricated event data | RPC failover across configured endpoints (`RPC_FAILOVER_THRESHOLD`), defensive parsing of RPC responses; cross-endpoint response validation is not yet implemented (see "Open gaps" below) | `crates/indexer` |
 | 15 | SSRF via a registered webhook target URL | Not yet enforced at the application layer — see "Open gaps" | `services/api/webhooks.go` |
+| 16 | A compromised or leaked read-only key (e.g. a frontend bundle) being used to manage webhooks or call contracts, not just read data | Per-key scopes (`events:read`, `streams:read`, `contracts:read`, `contracts:call`, `webhooks:read`, `webhooks:write`, `usage:read`) enforced per route; a request missing the required scope gets 403 FORBIDDEN | `services/api/middleware/scopes.go`, `routes.go` (#1022) |
 
 ## Open Gaps (Known, Not Yet Mitigated)
 
@@ -147,6 +148,11 @@ forgotten:
   placement entirely. Fine for the reference single-host/compose deployment;
   worth revisiting before a multi-tenant or less-trusted internal-network
   deployment topology.
+- **Scope enforcement does not yet cover WebSocket/GraphQL:** issue #1022's
+  scopes are enforced on the REST surface (`routes.go`'s `RequireScope`
+  wrapping), but `/ws` and `/graphql` authenticate a scoped key without
+  checking its scopes at connection time — a read-only key can still open
+  either transport today. Tracked as follow-up work; see `docs/api-keys.md`.
 
 ## Review Cadence
 
