@@ -21,15 +21,15 @@ func TestGQLParseSubscribe_Variables(t *testing.T) {
 		"query": "subscription($cid:String!){contractEvents(contractId:$cid){id}}",
 		"variables": {"contractId": "CTEST", "topic0": "transfer"}
 	}`)
-	cid, topic0, err := gqlParseSubscribe(payload)
+	cid, topics, err := gqlParseSubscribe(payload)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if cid != "CTEST" {
 		t.Errorf("contractId: got %q, want CTEST", cid)
 	}
-	if topic0 != "transfer" {
-		t.Errorf("topic0: got %q, want transfer", topic0)
+	if topics[0] != "transfer" {
+		t.Errorf("topic0: got %q, want transfer", topics[0])
 	}
 }
 
@@ -69,15 +69,15 @@ func TestGQLParseSubscribe_InlineQuery(t *testing.T) {
 	payload := json.RawMessage(`{
 		"query": "subscription { contractEvents(contractId: \"CINLINE\", topic0: \"mint\") { id } }"
 	}`)
-	cid, topic0, err := gqlParseSubscribe(payload)
+	cid, topics, err := gqlParseSubscribe(payload)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if cid != "CINLINE" {
 		t.Errorf("contractId: got %q, want CINLINE", cid)
 	}
-	if topic0 != "mint" {
-		t.Errorf("topic0: got %q, want mint", topic0)
+	if topics[0] != "mint" {
+		t.Errorf("topic0: got %q, want mint", topics[0])
 	}
 }
 
@@ -135,13 +135,13 @@ func TestGQLExtractKey_NilPayload(t *testing.T) {
 
 func TestGQLMatchesTopic0_ArrayTopics(t *testing.T) {
 	raw := []byte(`{"id":"e1","topics":["transfer","token"]}`)
-	if !gqlMatchesTopic0(raw, "transfer") {
+	if !(gqlTopicFilter{0: "transfer"}).matches(raw) {
 		t.Error("expected match for first topic")
 	}
-	if gqlMatchesTopic0(raw, "token") {
+	if (gqlTopicFilter{0: "token"}).matches(raw) {
 		t.Error("second topic must not match topic0 filter")
 	}
-	if gqlMatchesTopic0(raw, "other") {
+	if (gqlTopicFilter{0: "other"}).matches(raw) {
 		t.Error("unrelated topic must not match")
 	}
 }
@@ -149,17 +149,52 @@ func TestGQLMatchesTopic0_ArrayTopics(t *testing.T) {
 func TestGQLMatchesTopic0_StringEncodedTopics(t *testing.T) {
 	// Some Redis consumers serialise topics as a JSON string of a JSON array.
 	raw := []byte(`{"topics":"[\"mint\",\"addr\"]"}`)
-	if !gqlMatchesTopic0(raw, "mint") {
+	if !(gqlTopicFilter{0: "mint"}).matches(raw) {
 		t.Error("expected match for string-encoded topics")
 	}
-	if gqlMatchesTopic0(raw, "addr") {
+	if (gqlTopicFilter{0: "addr"}).matches(raw) {
 		t.Error("second topic must not match")
 	}
 }
 
 func TestGQLMatchesTopic0_EmptyTopics(t *testing.T) {
-	if gqlMatchesTopic0([]byte(`{"topics":[]}`), "transfer") {
+	if (gqlTopicFilter{0: "transfer"}).matches([]byte(`{"topics":[]}`)) {
 		t.Error("empty topics must not match")
+	}
+}
+
+func TestGQLTopicFilter_LaterPositions(t *testing.T) {
+	raw := []byte(`{"topics":["transfer","GFROM","GTO"]}`)
+	for _, tc := range []struct {
+		name   string
+		filter gqlTopicFilter
+		want   bool
+	}{
+		{"no filters", gqlTopicFilter{}, true},
+		{"topic2", gqlTopicFilter{2: "GTO"}, true},
+		{"topic0 and topic2", gqlTopicFilter{0: "transfer", 2: "GTO"}, true},
+		{"one of two differs", gqlTopicFilter{0: "mint", 2: "GTO"}, false},
+		{"value at another position", gqlTopicFilter{2: "GFROM"}, false},
+		{"position the event lacks", gqlTopicFilter{3: "USDC"}, false},
+	} {
+		if got := tc.filter.matches(raw); got != tc.want {
+			t.Errorf("%s: matches = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestGQLParseSubscribe_LaterTopics(t *testing.T) {
+	for name, raw := range map[string]string{
+		"variables": `{"variables":{"contractId":"C1","topic2":"GTO","topic3":"USDC"}}`,
+		"inline":    `{"query":"subscription { contractEvents(contractId: \"C1\", topic2: \"GTO\", topic3: \"USDC\") { id } }"}`,
+	} {
+		_, topics, err := gqlParseSubscribe(json.RawMessage(raw))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(topics) != 2 || topics[2] != "GTO" || topics[3] != "USDC" {
+			t.Errorf("%s: topics = %v", name, topics)
+		}
 	}
 }
 

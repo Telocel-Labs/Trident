@@ -6,7 +6,12 @@
 # Validates partition table definitions and sync cursor state.
 #
 # Usage:
-#   ./scripts/restore.sh <backup_file.dump> [target_database_url]
+#   ./scripts/restore.sh <backup_file.dump[.enc]> [target_database_url]
+#
+# Encrypted backups (<name>.dump.enc, produced by scripts/backup.sh when
+# BACKUP_ENCRYPTION_PASSPHRASE is set) are decrypted to a temporary file using
+# the same BACKUP_ENCRYPTION_PASSPHRASE; the checksum is verified before
+# decrypting.
 # =============================================================================
 
 set -euo pipefail
@@ -29,10 +34,28 @@ fi
 CHECKSUM_FILE="${BACKUP_FILE}.sha256"
 if [[ -f "$CHECKSUM_FILE" ]]; then
   echo "[+] Verifying SHA-256 integrity..."
-  sha256sum -c "$CHECKSUM_FILE"
+  # backup.sh records the bare file name, so verify from the file's own
+  # directory; older checksum files that embed a path still verify directly.
+  sha256sum -c "$CHECKSUM_FILE" 2>/dev/null \
+    || ( cd "$(dirname "$BACKUP_FILE")" && sha256sum -c "$(basename "$CHECKSUM_FILE")" )
   echo "[+] Checksum verification passed."
 else
   echo "[!] WARNING: Checksum file not found at ${CHECKSUM_FILE}. Proceeding with restore..."
+fi
+
+# 2. Decrypt if the backup is encrypted
+RESTORE_SOURCE="$BACKUP_FILE"
+if [[ "$BACKUP_FILE" == *.enc ]]; then
+  if [[ -z "${BACKUP_ENCRYPTION_PASSPHRASE:-}" ]]; then
+    echo "[-] ERROR: ${BACKUP_FILE} is encrypted; set BACKUP_ENCRYPTION_PASSPHRASE." >&2
+    exit 1
+  fi
+  RESTORE_SOURCE="$(mktemp)"
+  trap 'rm -f "$RESTORE_SOURCE"' EXIT
+  echo "[+] Decrypting backup..."
+  openssl enc -d -aes-256-cbc -pbkdf2 \
+    -pass env:BACKUP_ENCRYPTION_PASSPHRASE \
+    -in "$BACKUP_FILE" -out "$RESTORE_SOURCE"
 fi
 
 echo "[+] Initiating restore into target database..."
@@ -49,14 +72,14 @@ pg_restore \
   --no-privileges \
   --verbose \
   --dbname="$TARGET_URL" \
-  "$BACKUP_FILE"
+  "$RESTORE_SOURCE"
 
 END_TIME=$(date +%s)
 DURATION=$((END_TIME - START_TIME))
 
 echo "[+] Database restore completed in ${DURATION}s."
 
-# 2. Validation Queries
+# 3. Validation Queries
 #
 # Table names verified against database/migrations/0001_init.sql and
 # 0010_token_events.sql: the real tables are indexed_contracts and

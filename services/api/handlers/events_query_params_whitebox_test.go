@@ -5,8 +5,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/Depo-dev/trident/services/api/cursor"
@@ -49,6 +52,10 @@ func TestListEventsForwardsEveryAcceptedParam(t *testing.T) {
 		"event_type": "diagnostic",
 		"topic0":     "transfer",
 		"topic1":     "mint",
+		"topic2":     "GTO",
+		"topic3":     "USDC",
+		"txHash":     strings.Repeat("ab", 32),
+		"order":      "desc",
 	}
 
 	pool := fakeEventsRowQuerier{row: fakeTimeRangeRow{minSeq: 100, maxSeq: 200}}
@@ -85,6 +92,71 @@ func TestListEventsForwardsEveryAcceptedParam(t *testing.T) {
 				t.Errorf("%s=%s is accepted but never reaches the backend", name, value)
 			}
 		})
+	}
+}
+
+func TestListEventsTxHashAndOrder(t *testing.T) {
+	lower := strings.Repeat("ab", 32)
+	for _, tc := range []struct {
+		name      string
+		query     url.Values
+		wantCode  int
+		wantTx    string
+		wantOrder gen.EventOrder
+	}{
+		{"defaults to ascending", nil, 200, "", gen.EventOrder_EVENT_ORDER_ASC},
+		{"valid hash", url.Values{"txHash": {lower}}, 200, lower, gen.EventOrder_EVENT_ORDER_ASC},
+		{"uppercase hash", url.Values{"txHash": {strings.ToUpper(lower)}}, 200, lower, gen.EventOrder_EVENT_ORDER_ASC},
+		{"hash with contractId", url.Values{"txHash": {lower}, "contractId": {testContractID}}, 200, lower, gen.EventOrder_EVENT_ORDER_ASC},
+		{"short hash", url.Values{"txHash": {lower[1:]}}, 400, "", 0},
+		{"non-hex hash", url.Values{"txHash": {"zz" + lower[2:]}}, 400, "", 0},
+		{"desc", url.Values{"order": {"DESC"}}, 200, "", gen.EventOrder_EVENT_ORDER_DESC},
+		{"unknown order", url.Values{"order": {"newest"}}, 400, "", 0},
+		{"unknown topic position", url.Values{"topic4": {"x"}}, 400, "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &gqlFakeEventsClient{}
+			setEventsClientForTest(t, fake)
+			rec := httptest.NewRecorder()
+			ListEvents(rec, httptest.NewRequest(http.MethodGet, "/v1/events?"+tc.query.Encode(), nil))
+			if rec.Code != tc.wantCode {
+				t.Fatalf("want %d, got %d: %s", tc.wantCode, rec.Code, rec.Body.String())
+			}
+			if tc.wantCode != http.StatusOK {
+				if fake.gotList != nil {
+					t.Error("an invalid request reached the backend")
+				}
+				return
+			}
+			got := fake.gotList
+			if got.TransactionHash != tc.wantTx || got.Order != tc.wantOrder || got.ContractId != tc.query.Get("contractId") {
+				t.Errorf("forwarded %+v", got)
+			}
+		})
+	}
+}
+
+// The backend explains why it rejected a cursor; that reason must reach the
+// caller, while a message from any other failure must not.
+func TestListEventsPassesOnInvalidArgumentReason(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		code int
+		want string
+	}{
+		{status.Error(codes.InvalidArgument, "cursor was issued for a different order"), 400, "different order"},
+		{status.Error(codes.Internal, "secret detail"), 500, "failed to fetch events"},
+	} {
+		setEventsClientForTest(t, &gqlFakeEventsClient{
+			listEvents: func(context.Context, *gen.ListEventsRequest) (*gen.ListEventsResponse, error) {
+				return nil, tc.err
+			},
+		})
+		rec := httptest.NewRecorder()
+		ListEvents(rec, httptest.NewRequest(http.MethodGet, "/v1/events", nil))
+		if rec.Code != tc.code || !strings.Contains(rec.Body.String(), tc.want) || strings.Contains(rec.Body.String(), "secret") {
+			t.Errorf("%v: got %d %s", tc.err, rec.Code, rec.Body.String())
+		}
 	}
 }
 

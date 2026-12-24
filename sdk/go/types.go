@@ -20,12 +20,19 @@ type QueryEventsParams struct {
 	ContractID string  `json:"contract_id,omitempty"`
 	Topic0     string  `json:"topic_0,omitempty"`
 	Topic1     string  `json:"topic_1,omitempty"`
+	Topic2     string  `json:"topic_2,omitempty"`
+	Topic3     string  `json:"topic_3,omitempty"`
 	LedgerFrom *uint64 `json:"ledger_from,omitempty"`
 	LedgerTo   *uint64 `json:"ledger_to,omitempty"`
 	Cursor     string  `json:"cursor,omitempty"`
 	Limit      int     `json:"limit,omitempty"`
 	// EventType is "contract", "system" or "diagnostic". Empty means all types.
 	EventType string `json:"event_type,omitempty"`
+	// TxHash is a transaction hash (64 hex characters).
+	TxHash string `json:"tx_hash,omitempty"`
+	// Order is "asc" (oldest first, the default) or "desc" (newest first). A
+	// cursor is only valid with the order that produced it.
+	Order string `json:"order,omitempty"`
 }
 
 // PaginatedEvents envelope containing a list of events and cursor for pagination.

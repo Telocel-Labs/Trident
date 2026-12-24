@@ -3,6 +3,7 @@ import '../styles/global.css';
 import ExternalLink from '../components/ExternalLink.astro';
 import NavLink from '../components/NavLink.astro';
 import SkipLink from '../components/SkipLink.astro';
+import { NETWORK_COOKIE, resolveNetwork, switchTargetPath, withNetwork } from '../lib/network';
 
 interface Props {
   title: string;
@@ -19,6 +20,17 @@ const {
   ogDescription,
   canonical,
 } = Astro.props;
+
+const network = resolveNetwork(
+  Astro.url.searchParams.get('network'),
+  Astro.cookies.get(NETWORK_COOKIE)?.value,
+);
+const networkSearch = `?network=${network}`;
+const switchPath = switchTargetPath(Astro.url.pathname);
+const networks = [
+  { id: 'testnet', label: 'Testnet' },
+  { id: 'mainnet', label: 'Mainnet' },
+] as const;
 
 const fullTitle = title ? `${title} | Trident Explorer` : 'Trident Explorer';
 ---
@@ -42,9 +54,19 @@ const fullTitle = title ? `${title} | Trident Explorer` : 'Trident Explorer';
       <a href="/" class="font-bold text-white tracking-tight text-lg">
         <span aria-hidden="true">&#x1F531;</span> Trident
       </a>
+      <div class="flex items-center gap-1 rounded-lg border border-gray-800 p-1 text-xs" role="group" aria-label="Network">
+        {networks.map((n) => (
+          <a
+            href={withNetwork(switchPath, n.id, switchPath === Astro.url.pathname ? Astro.url.searchParams : undefined)}
+            aria-current={n.id === network ? true : undefined}
+            class="rounded-md px-2.5 py-1 text-gray-400 transition-colors hover:text-white aria-[current]:bg-gray-800 aria-[current]:font-medium aria-[current]:text-white"
+            >{n.label}</a
+          >
+        ))}
+      </div>
       <nav class="flex gap-5 text-sm text-gray-400" aria-label="Main">
-        <NavLink href="/explorer" section={['/contract']}>Explorer</NavLink>
-        <NavLink href="/status">Status</NavLink>
+        <NavLink href="/explorer" search={networkSearch} section={['/contract']}>Explorer</NavLink>
+        <NavLink href="/status" search={networkSearch}>Status</NavLink>
         <ExternalLink
           href="https://docs.trident.dev"
           class="hover:text-white transition-colors">Docs</ExternalLink>
@@ -58,7 +80,7 @@ const fullTitle = title ? `${title} | Trident Explorer` : 'Trident Explorer';
       <slot />
     </main>
 
-    <footer class="border-t border-gray-800 px-4 py-4 text-center text-xs text-gray-500 flex justify-between items-center max-w-6xl mx-auto">
+    <footer class="border-t border-gray-800 px-4 py-4 text-center text-xs text-gray-400 flex justify-between items-center max-w-6xl mx-auto">
       <span>Trident &mdash; Soroban Event Indexer for Stellar</span>
       <a href="/status" class="hover:text-gray-300 transition-colors">System Status</a>
     </footer>

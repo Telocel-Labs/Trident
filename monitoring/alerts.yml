@@ -733,8 +733,9 @@ groups:
           runbook_url: "docs/runbooks/alerts.md#tridentindexerdbpoolsaturated"
 
   # ---------------------------------------------------------------------------
-  # Backups (issue #483) — requires something to push
-  # trident_database_backup_last_success_timestamp_seconds; nothing does yet.
+  # Backups (issue #483, #794) — scripts/backup.sh pushes/writes
+  # trident_database_backup_last_success_timestamp_seconds (node_exporter
+  # textfile collector, or a Pushgateway when run as the Helm backup CronJob).
   # ---------------------------------------------------------------------------
   - name: trident-alerts
     rules:
@@ -746,6 +747,7 @@ groups:
         annotations:
           summary: "Database backup has not succeeded in over 26 hours"
           description: "Automated PostgreSQL backup job has failed or failed to run, risking data loss."
+          runbook_url: "docs/runbooks/alerts.md#tridentdatabasebackupfailed"
 
   # ---------------------------------------------------------------------------
   # Chain integrity & RPC availability signals with no alert yet (issue

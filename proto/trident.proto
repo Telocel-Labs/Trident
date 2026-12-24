@@ -65,6 +65,20 @@ message Event {
 // ListEvents
 // ---------------------------------------------------------------------------
 
+// Direction of a ListEvents page through the total order
+// (ledger_sequence, transaction_hash, event_index).
+enum EventOrder {
+  // Treated as EVENT_ORDER_ASC, so callers that predate this field are
+  // unaffected.
+  EVENT_ORDER_UNSPECIFIED = 0;
+
+  // Oldest first.
+  EVENT_ORDER_ASC = 1;
+
+  // Newest first.
+  EVENT_ORDER_DESC = 2;
+}
+
 message ListEventsRequest {
   // Filter by contract address. Empty string means all contracts.
   string contract_id = 1;
@@ -94,6 +108,19 @@ message ListEventsRequest {
   // Filter by event type: "contract" | "system" | "diagnostic".
   // Empty string means all types.
   string event_type = 9;
+
+  // Filter by transaction hash: 64 lowercase hex characters.
+  // Empty string means all transactions.
+  string transaction_hash = 10;
+
+  // Filter by the value of the third topic.
+  string topic_2 = 11;
+
+  // Filter by the value of the fourth topic.
+  string topic_3 = 12;
+
+  // Page direction. A cursor is only valid with the order that produced it.
+  EventOrder order = 13;
 }
 
 message ListEventsResponse {
@@ -135,4 +162,8 @@ message StreamEventsRequest {
   // is the previous behaviour. Mirrors SSE Last-Event-ID semantics so a
   // reconnecting client can replay what it missed instead of losing it.
   string start_id = 3;
+
+  // Optional filters on the third and fourth topics, matched like topic_0.
+  string topic_2 = 4;
+  string topic_3 = 5;
 }

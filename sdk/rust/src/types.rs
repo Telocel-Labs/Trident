@@ -115,6 +115,10 @@ pub struct QueryParams {
     pub contract_id: Option<String>,
     pub topic_0: Option<String>,
     pub topic_1: Option<String>,
+    pub topic_2: Option<String>,
+    pub topic_3: Option<String>,
+    /// Transaction hash (64 hex characters).
+    pub tx_hash: Option<String>,
     pub from_ledger: Option<u64>,
     pub to_ledger: Option<u64>,
     /// Pagination cursor returned by a previous call.
@@ -122,6 +126,27 @@ pub struct QueryParams {
     /// Maximum number of events to return (default: 50).
     pub first: Option<u32>,
     pub event_type: Option<String>,
+    /// Sort order (default: oldest first). A cursor is only valid with the
+    /// order that produced it.
+    pub order: Option<EventOrder>,
+}
+
+/// Sort order for [`query_events`](crate::TridentClient::query_events).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventOrder {
+    /// Oldest first.
+    Asc,
+    /// Newest first.
+    Desc,
+}
+
+impl EventOrder {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Asc => "asc",
+            Self::Desc => "desc",
+        }
+    }
 }
 
 /// Category of a Soroban event.

@@ -1,0 +1,100 @@
+{{- if .Values.backup.enabled }}
+# Scheduled PostgreSQL backup (issue #794): runs scripts/backup.sh (shipped
+# with the chart as files/backup.sh) on a schedule, encrypts the dump when
+# BACKUP_ENCRYPTION_PASSPHRASE is provided, copies it to S3-compatible object
+# storage when BACKUP_S3_URI is provided, and pushes the
+# trident_database_backup_* metrics to a Pushgateway when
+# backup.pushgatewayUrl is set (there is no node_exporter textfile collector
+# inside a CronJob), which is what monitoring/alerts.yml's
+# TridentDatabaseBackupFailed alert reads.
+#
+# Off by default: it needs a Secret with the object-storage credentials (see
+# backup.existingSecret in values.yaml and docs/runbooks/postgres-backup-restore.md).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "trident.fullname" . }}-backup-script
+  labels:
+    {{- include "trident.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+data:
+  backup.sh: |
+    {{- .Files.Get "files/backup.sh" | nindent 4 }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "trident.fullname" . }}-backup
+  labels:
+    {{- include "trident.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+spec:
+  schedule: {{ .Values.backup.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            {{- include "trident.selectorLabels" (dict "root" . "component" "backup") | nindent 12 }}
+        spec:
+          {{- include "trident.imagePullSecrets" . | nindent 10 }}
+          restartPolicy: Never
+          containers:
+            - name: backup
+              image: "{{ .Values.backup.image.repository }}:{{ .Values.backup.image.tag }}"
+              imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -e
+                  {{- if .Values.backup.installTools }}
+                  apk add --no-cache bash openssl aws-cli curl
+                  {{- end }}
+                  exec bash /scripts/backup.sh /backups
+              env:
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.global.existingSecret }}
+                      key: DATABASE_URL
+                - name: BACKUP_RETENTION_DAYS
+                  value: {{ .Values.backup.retentionDays | quote }}
+                - name: TEXTFILE_COLLECTOR_DIR
+                  value: /tmp/textfile_collector
+                {{- if .Values.backup.pushgatewayUrl }}
+                - name: PUSHGATEWAY_URL
+                  value: {{ .Values.backup.pushgatewayUrl | quote }}
+                {{- end }}
+                {{- range $key := list "BACKUP_S3_URI" "BACKUP_ENCRYPTION_PASSPHRASE" "AWS_ACCESS_KEY_ID" "AWS_SECRET_ACCESS_KEY" "AWS_DEFAULT_REGION" "AWS_ENDPOINT_URL" }}
+                - name: {{ $key }}
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $.Values.backup.existingSecret }}
+                      key: {{ $key }}
+                      optional: true
+                {{- end }}
+              volumeMounts:
+                - name: script
+                  mountPath: /scripts
+                - name: backups
+                  mountPath: /backups
+          volumes:
+            - name: script
+              configMap:
+                name: {{ include "trident.fullname" . }}-backup-script
+            - name: backups
+              emptyDir: {}
+          {{- with .Values.backup.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.backup.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+{{- end }}

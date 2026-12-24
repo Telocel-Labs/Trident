@@ -148,6 +148,26 @@ describe('contract live feed', () => {
     expect(MockEventSource.instances).toHaveLength(2);
   });
 
+  it('renders live rows with a data-ts timestamp and a Stellar Expert transaction link', async () => {
+    const { liveRowHtml } = await import('./contract-sse');
+    const html = liveRowHtml({
+      contract_id: 'CABC',
+      event_id: '1-0',
+      ledger_sequence: '123',
+      ledger_timestamp: '2025-01-01T00:00:00Z',
+      transaction_hash: 'abcdef1234567890abcdef1234567890abcdef12',
+      event_index: '0',
+      event_type: 'contract',
+      topics: '["transfer"]',
+      data: '"x"',
+    });
+    expect(html).toContain('data-ts="2025-01-01T00:00:00Z"');
+    expect(html).toContain('title="2025-01-01T00:00:00Z"');
+    expect(html).toContain(
+      'href="https://stellar.expert/explorer/testnet/tx/abcdef1234567890abcdef1234567890abcdef12"',
+    );
+  });
+
   it('cancels the pending retry when the user clicks Reconnect', () => {
     latest().failTerminal();
     doc.dispatch('click', {

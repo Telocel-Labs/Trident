@@ -73,6 +73,17 @@ func writeError(w http.ResponseWriter, statusCode int, code ErrorCode, message, 
 	})
 }
 
+// GRPCClientMessage returns the message to show a caller for a failed gRPC
+// call. An InvalidArgument message describes the caller's own input (for
+// example a cursor used with the wrong order), so it is passed through. Any
+// other message may describe internals and is replaced by fallback.
+func GRPCClientMessage(err error, fallback string) string {
+	if st, ok := status.FromError(err); ok && st.Code() == codes.InvalidArgument {
+		return st.Message()
+	}
+	return fallback
+}
+
 // GRPCToHTTP maps a gRPC error to HTTP status code and error code
 func GRPCToHTTP(err error) (int, ErrorCode) {
 	if err == nil {

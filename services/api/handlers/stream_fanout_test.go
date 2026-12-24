@@ -171,6 +171,38 @@ func TestStreamSharesOneRedisReaderAcrossClients(t *testing.T) {
 	}
 }
 
+func TestStreamFiltersByLaterTopics(t *testing.T) {
+	fake := &fakeStreamRedis{}
+	mux := http.NewServeMux()
+	mux.Handle("/s", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers.Stream(fake)(w, r.WithContext(middleware.WithNetwork(r.Context(), "testnet")))
+	}))
+	sc, stop := openSSE(t, mux, "contractId="+fanoutContractID+"&topic0=transfer&topic2=GTO&topic3=USDC")
+	defer stop()
+	time.Sleep(100 * time.Millisecond)
+
+	for _, e := range [][2]string{
+		{"other-position", `["transfer","GTO","GFROM","USDC"]`},
+		{"no-topic3", `["transfer","GFROM","GTO"]`},
+		{"other-topic3", `["transfer","GFROM","GTO","EURC"]`},
+		{"match", `["transfer","GFROM","GTO","USDC"]`},
+	} {
+		fake.add(map[string]any{"contract_id": fanoutContractID, "network": "testnet", "topics": e[1], "id": e[0]})
+	}
+
+	for sc.Scan() {
+		line := sc.Text()
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		if !strings.Contains(line, `"id":"match"`) {
+			t.Fatalf("received an event the filters exclude: %s", line)
+		}
+		return
+	}
+	t.Fatal("stream ended without the matching event")
+}
+
 func TestStreamFiltersNetworkAndExposesEventID(t *testing.T) {
 	fake := &fakeStreamRedis{}
 	mux := http.NewServeMux()

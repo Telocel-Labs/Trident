@@ -1194,6 +1194,30 @@ considers this endpoint close to unusable, not merely degraded.
 **Escalation:** `severity: page` — this endpoint is near-unusable by the
 scorer's own floor.
 
+## TridentDatabaseBackupFailed
+
+**Means:** `trident_database_backup_last_success_timestamp_seconds` is more
+than 26 hours old (or has never been written): the scheduled PostgreSQL
+backup either failed or stopped running, so the newest restorable copy is
+older than the daily schedule allows for.
+
+**Why this threshold:** backups run daily (02:00 UTC by default); 26 hours is
+one interval plus slack for a slow run, so a single missed or failed run pages.
+
+**First steps:**
+1. Kubernetes: `kubectl get cronjob,job -l app.kubernetes.io/component=backup`
+   and `kubectl logs job/<latest backup job>` — `scripts/backup.sh` prints the
+   failing step (`pg_dump`, encryption, the `aws s3 cp` off-site copy).
+   Host cron/systemd: run `scripts/backup.sh` by hand with the same
+   environment and read the error.
+2. Common causes: expired or wrong object-storage credentials in the
+   `trident-backup` Secret, an unreachable bucket/endpoint, a `pg_dump`
+   client older than the server's PostgreSQL major version
+   (`backup.image.tag`), or the Pushgateway/textfile collector not receiving
+   the metric even though the backup itself succeeded (check the job log
+   for "Backup successfully completed").
+3. Once fixed, trigger a run (`kubectl create job --from=cronjob/<name>-backup manual-backup`)
+   and confirm the metric advances. See `docs/runbooks/postgres-backup-restore.md`.
 ## APIAvailabilityFastBurn
 
 **Means:** over 7.2% of API requests returned a 5xx status for both the last

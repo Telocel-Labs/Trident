@@ -27,7 +27,7 @@ const (
 	// gqlMaxQueryLen and gqlMaxSubsPerConn are the "depth/complexity" guard
 	// equivalents for this protocol (issue #317). There is no general
 	// GraphQL execution engine here — subscribe payloads are parsed by
-	// gqlParseSubscribe into a fixed shape (contractId, topic0), so there is
+	// gqlParseSubscribe into a fixed shape (contractId, topic filters), so there is
 	// no query tree to compute a depth/complexity score over. What actually
 	// exists to abuse is (a) an arbitrarily long `query` string being sent
 	// repeatedly, and (b) a single connection opening unbounded numbers of
@@ -360,7 +360,7 @@ func serveGQL(conn net.Conn, bufrw *bufio.ReadWriter, hub *Hub, deps GraphQLDeps
 					continue
 				}
 
-				contractID, topic0, err := gqlParseSubscribe(msg.Payload)
+				contractID, topics, err := gqlParseSubscribe(msg.Payload)
 				if err != nil {
 					_ = gc.write(gqlErrorMsg(msg.ID, err.Error()))
 					continue
@@ -386,7 +386,7 @@ func serveGQL(conn net.Conn, bufrw *bufio.ReadWriter, hub *Hub, deps GraphQLDeps
 				}
 				hub.register(sub)
 				subs[msg.ID] = sub
-				go gqlForward(sub, msg.ID, topic0, gc)
+				go gqlForward(sub, msg.ID, topics, gc)
 
 			case "complete":
 				if sub, ok := subs[msg.ID]; ok {
@@ -407,9 +407,9 @@ func serveGQL(conn net.Conn, bufrw *bufio.ReadWriter, hub *Hub, deps GraphQLDeps
 // gqlForward reads events from sub and writes graphql-transport-ws next
 // messages to gc. It exits when sub.send is closed (on hub unregister) or
 // when a write fails (connection dead).
-func gqlForward(sub *gqlSub, opID, topic0 string, gc *gqlConn) {
+func gqlForward(sub *gqlSub, opID string, topics gqlTopicFilter, gc *gqlConn) {
 	for raw := range sub.send {
-		if topic0 != "" && !gqlMatchesTopic0(raw, topic0) {
+		if !topics.matches(raw) {
 			continue
 		}
 		if err := gc.write(gqlNextMsg(opID, raw)); err != nil {
@@ -509,36 +509,47 @@ func readClientFrame(r *bufio.Reader) ([]byte, byte, error) {
 
 var (
 	reContractID = regexp.MustCompile(`contractId\s*:\s*"([^"]+)"`)
-	reTopic0     = regexp.MustCompile(`topic0\s*:\s*"([^"]+)"`)
+
+	// gqlTopicArgs are the topic filters contractEvents accepts.
+	gqlTopicArgs = []struct {
+		position int
+		name     string
+		inline   *regexp.Regexp
+	}{
+		{0, "topic0", regexp.MustCompile(`topic0\s*:\s*"([^"]+)"`)},
+		{2, "topic2", regexp.MustCompile(`topic2\s*:\s*"([^"]+)"`)},
+		{3, "topic3", regexp.MustCompile(`topic3\s*:\s*"([^"]+)"`)},
+	}
 )
 
-// gqlParseSubscribe extracts contractId and topic0 from a subscribe payload.
+// gqlTopicFilter maps a topic position to the value it must equal. An empty
+// filter matches every event.
+type gqlTopicFilter map[int]string
+
+// gqlParseSubscribe extracts contractId and the topic filters from a subscribe payload.
 // Variables take precedence over inline query arguments.
-func gqlParseSubscribe(payload json.RawMessage) (contractID, topic0 string, err error) {
+func gqlParseSubscribe(payload json.RawMessage) (contractID string, topics gqlTopicFilter, err error) {
 	if payload == nil {
-		return "", "", fmt.Errorf("missing subscribe payload")
+		return "", nil, fmt.Errorf("missing subscribe payload")
 	}
 	var p struct {
 		Query     string                 `json:"query"`
 		Variables map[string]interface{} `json:"variables"`
 	}
 	if jsonErr := json.Unmarshal(payload, &p); jsonErr != nil {
-		return "", "", fmt.Errorf("invalid subscribe payload")
+		return "", nil, fmt.Errorf("invalid subscribe payload")
 	}
 
 	// Reject an abusively long query string outright rather than regex-
 	// matching against it — the "depth/complexity" guard equivalent for a
 	// protocol with no query executor (issue #317).
 	if len(p.Query) > gqlMaxQueryLen {
-		return "", "", fmt.Errorf("query exceeds maximum length of %d bytes", gqlMaxQueryLen)
+		return "", nil, fmt.Errorf("query exceeds maximum length of %d bytes", gqlMaxQueryLen)
 	}
 
 	if p.Variables != nil {
 		if v, ok := p.Variables["contractId"].(string); ok {
 			contractID = v
-		}
-		if v, ok := p.Variables["topic0"].(string); ok {
-			topic0 = v
 		}
 	}
 
@@ -547,16 +558,19 @@ func gqlParseSubscribe(payload json.RawMessage) (contractID, topic0 string, err 
 			contractID = m[1]
 		}
 	}
-	if topic0 == "" {
-		if m := reTopic0.FindStringSubmatch(p.Query); len(m) == 2 {
-			topic0 = m[1]
+	topics = gqlTopicFilter{}
+	for _, arg := range gqlTopicArgs {
+		if v, ok := p.Variables[arg.name].(string); ok && v != "" {
+			topics[arg.position] = v
+		} else if m := arg.inline.FindStringSubmatch(p.Query); len(m) == 2 {
+			topics[arg.position] = m[1]
 		}
 	}
 
 	if contractID == "" {
-		return "", "", fmt.Errorf("contractId is required")
+		return "", nil, fmt.Errorf("contractId is required")
 	}
-	return contractID, topic0, nil
+	return contractID, topics, nil
 }
 
 // gqlExtractKey extracts an API key from a connection_init payload.
@@ -613,24 +627,33 @@ func gqlErrorMsg(id, message string) gqlMessage {
 	return gqlMessage{Type: "error", ID: id, Payload: json.RawMessage(errs)}
 }
 
-// gqlMatchesTopic0 reports whether the first topic in a raw event payload
-// equals topic0. Handles both JSON-array and JSON-string-encoded-array formats.
-func gqlMatchesTopic0(payload []byte, topic0 string) bool {
+// matches reports whether a raw event payload satisfies every filter. Handles
+// both JSON-array and JSON-string-encoded-array topics.
+func (f gqlTopicFilter) matches(payload []byte) bool {
+	if len(f) == 0 {
+		return true
+	}
 	var ev struct {
 		Topics interface{} `json:"topics"`
 	}
 	if err := json.Unmarshal(payload, &ev); err != nil {
 		return false
 	}
+	var topics []string
 	switch t := ev.Topics.(type) {
 	case []interface{}:
-		return len(t) > 0 && fmt.Sprint(t[0]) == topic0
+		for _, v := range t {
+			topics = append(topics, fmt.Sprint(v))
+		}
 	case string:
-		var arr []string
-		if err := json.Unmarshal([]byte(t), &arr); err != nil {
+		if err := json.Unmarshal([]byte(t), &topics); err != nil {
 			return false
 		}
-		return len(arr) > 0 && arr[0] == topic0
 	}
-	return false
+	for position, want := range f {
+		if position >= len(topics) || topics[position] != want {
+			return false
+		}
+	}
+	return true
 }

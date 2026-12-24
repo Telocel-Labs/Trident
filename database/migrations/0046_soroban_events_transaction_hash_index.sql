@@ -1,0 +1,33 @@
+-- Migration 0046: index soroban_events by transaction hash (issue #1000).
+-- ---------------------------------------------------------------------------
+-- Serves GET /v1/events?txHash=..., i.e.
+--
+--   WHERE network = $1 AND transaction_hash = $2
+--   ORDER BY ledger_sequence, transaction_hash, event_index
+--
+-- The only existing index containing transaction_hash is the natural-key
+-- constraint from 0025, whose leading column is ledger_sequence. A caller
+-- looking up a transaction does not know its ledger, so that index cannot be
+-- used to seek.
+--
+-- Existing partitions: creating the index on the partitioned parent builds it
+-- on every partition and attaches it to partitions created later. The hash
+-- does not identify a partition, so a lookup probes this index once per
+-- partition; each probe that finds nothing costs a few page reads.
+--
+-- lint:allow-long-lock  sqlx wraps each migration in a transaction, and
+--   CREATE INDEX CONCURRENTLY can run neither inside a transaction block nor
+--   on a partitioned parent. This build therefore blocks writes to
+--   soroban_events while it runs. To avoid that on a large database, build it
+--   by hand before running this migration:
+--     1. CREATE INDEX idx_soroban_events_network_tx
+--          ON ONLY soroban_events (network, transaction_hash);
+--     2. for each partition <p>:
+--          CREATE INDEX CONCURRENTLY <p>_network_tx_idx
+--            ON <p> (network, transaction_hash);
+--          ALTER INDEX idx_soroban_events_network_tx
+--            ATTACH PARTITION <p>_network_tx_idx;
+--   The IF NOT EXISTS guard then makes this migration a no-op.
+
+CREATE INDEX IF NOT EXISTS idx_soroban_events_network_tx
+    ON soroban_events (network, transaction_hash);

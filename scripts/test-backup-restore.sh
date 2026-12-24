@@ -37,6 +37,12 @@ command -v psql >/dev/null 2>&1 || { echo "error: psql is required" >&2; exit 2;
 command -v pg_dump >/dev/null 2>&1 || { echo "error: pg_dump is required" >&2; exit 2; }
 command -v pg_restore >/dev/null 2>&1 || { echo "error: pg_restore is required" >&2; exit 2; }
 
+# The Helm chart's backup CronJob ships its own copy of backup.sh (Helm can
+# only read files inside the chart directory). Fail here if the copy drifts.
+if ! cmp -s scripts/backup.sh helm/trident/files/backup.sh; then
+  echo "error: helm/trident/files/backup.sh differs from scripts/backup.sh; copy scripts/backup.sh over it" >&2
+  exit 1
+fi
 WORKDIR=$(mktemp -d)
 trap 'rm -rf "$WORKDIR"' EXIT
 

@@ -49,6 +49,7 @@ async function main() {
     const result = await client.queryEvents({
       contractId: CONTRACT_ID,
       limit: 5,
+      order: "desc",
     });
 
     console.log(`Found ${result.events.length} recent events.\n`);

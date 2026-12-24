@@ -54,6 +54,18 @@ func (c *Client) QueryEvents(ctx context.Context, params QueryEventsParams, opts
 	if params.Topic1 != "" {
 		q.Set("topic1", params.Topic1)
 	}
+	if params.Topic2 != "" {
+		q.Set("topic2", params.Topic2)
+	}
+	if params.Topic3 != "" {
+		q.Set("topic3", params.Topic3)
+	}
+	if params.TxHash != "" {
+		q.Set("txHash", params.TxHash)
+	}
+	if params.Order != "" {
+		q.Set("order", params.Order)
+	}
 	if params.LedgerFrom != nil {
 		q.Set("ledgerFrom", strconv.FormatUint(*params.LedgerFrom, 10))
 	}

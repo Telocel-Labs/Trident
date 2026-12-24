@@ -21,6 +21,61 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// Direction of a ListEvents page through the total order
+// (ledger_sequence, transaction_hash, event_index).
+type EventOrder int32
+
+const (
+	// Treated as EVENT_ORDER_ASC, so callers that predate this field are
+	// unaffected.
+	EventOrder_EVENT_ORDER_UNSPECIFIED EventOrder = 0
+	// Oldest first.
+	EventOrder_EVENT_ORDER_ASC EventOrder = 1
+	// Newest first.
+	EventOrder_EVENT_ORDER_DESC EventOrder = 2
+)
+
+// Enum value maps for EventOrder.
+var (
+	EventOrder_name = map[int32]string{
+		0: "EVENT_ORDER_UNSPECIFIED",
+		1: "EVENT_ORDER_ASC",
+		2: "EVENT_ORDER_DESC",
+	}
+	EventOrder_value = map[string]int32{
+		"EVENT_ORDER_UNSPECIFIED": 0,
+		"EVENT_ORDER_ASC":         1,
+		"EVENT_ORDER_DESC":        2,
+	}
+)
+
+func (x EventOrder) Enum() *EventOrder {
+	p := new(EventOrder)
+	*p = x
+	return p
+}
+
+func (x EventOrder) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (EventOrder) Descriptor() protoreflect.EnumDescriptor {
+	return file_proto_trident_proto_enumTypes[0].Descriptor()
+}
+
+func (EventOrder) Type() protoreflect.EnumType {
+	return &file_proto_trident_proto_enumTypes[0]
+}
+
+func (x EventOrder) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use EventOrder.Descriptor instead.
+func (EventOrder) EnumDescriptor() ([]byte, []int) {
+	return file_proto_trident_proto_rawDescGZIP(), []int{0}
+}
+
 type Event struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// UUID primary key as assigned by PostgreSQL.
@@ -169,7 +224,16 @@ type ListEventsRequest struct {
 	Network string `protobuf:"bytes,8,opt,name=network,proto3" json:"network,omitempty"`
 	// Filter by event type: "contract" | "system" | "diagnostic".
 	// Empty string means all types.
-	EventType     string `protobuf:"bytes,9,opt,name=event_type,json=eventType,proto3" json:"event_type,omitempty"`
+	EventType string `protobuf:"bytes,9,opt,name=event_type,json=eventType,proto3" json:"event_type,omitempty"`
+	// Filter by transaction hash: 64 lowercase hex characters.
+	// Empty string means all transactions.
+	TransactionHash string `protobuf:"bytes,10,opt,name=transaction_hash,json=transactionHash,proto3" json:"transaction_hash,omitempty"`
+	// Filter by the value of the third topic.
+	Topic_2 string `protobuf:"bytes,11,opt,name=topic_2,json=topic2,proto3" json:"topic_2,omitempty"`
+	// Filter by the value of the fourth topic.
+	Topic_3 string `protobuf:"bytes,12,opt,name=topic_3,json=topic3,proto3" json:"topic_3,omitempty"`
+	// Page direction. A cursor is only valid with the order that produced it.
+	Order         EventOrder `protobuf:"varint,13,opt,name=order,proto3,enum=trident.EventOrder" json:"order,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -265,6 +329,34 @@ func (x *ListEventsRequest) GetEventType() string {
 		return x.EventType
 	}
 	return ""
+}
+
+func (x *ListEventsRequest) GetTransactionHash() string {
+	if x != nil {
+		return x.TransactionHash
+	}
+	return ""
+}
+
+func (x *ListEventsRequest) GetTopic_2() string {
+	if x != nil {
+		return x.Topic_2
+	}
+	return ""
+}
+
+func (x *ListEventsRequest) GetTopic_3() string {
+	if x != nil {
+		return x.Topic_3
+	}
+	return ""
+}
+
+func (x *ListEventsRequest) GetOrder() EventOrder {
+	if x != nil {
+		return x.Order
+	}
+	return EventOrder_EVENT_ORDER_UNSPECIFIED
 }
 
 type ListEventsResponse struct {
@@ -394,7 +486,10 @@ type StreamEventsRequest struct {
 	// Empty means "live tail" — only events published after subscribing, which
 	// is the previous behaviour. Mirrors SSE Last-Event-ID semantics so a
 	// reconnecting client can replay what it missed instead of losing it.
-	StartId       string `protobuf:"bytes,3,opt,name=start_id,json=startId,proto3" json:"start_id,omitempty"`
+	StartId string `protobuf:"bytes,3,opt,name=start_id,json=startId,proto3" json:"start_id,omitempty"`
+	// Optional filters on the third and fourth topics, matched like topic_0.
+	Topic_2       string `protobuf:"bytes,4,opt,name=topic_2,json=topic2,proto3" json:"topic_2,omitempty"`
+	Topic_3       string `protobuf:"bytes,5,opt,name=topic_3,json=topic3,proto3" json:"topic_3,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -450,6 +545,20 @@ func (x *StreamEventsRequest) GetStartId() string {
 	return ""
 }
 
+func (x *StreamEventsRequest) GetTopic_2() string {
+	if x != nil {
+		return x.Topic_2
+	}
+	return ""
+}
+
+func (x *StreamEventsRequest) GetTopic_3() string {
+	if x != nil {
+		return x.Topic_3
+	}
+	return ""
+}
+
 var File_proto_trident_proto protoreflect.FileDescriptor
 
 const file_proto_trident_proto_rawDesc = "" +
@@ -470,7 +579,7 @@ const file_proto_trident_proto_rawDesc = "" +
 	"\x04data\x18\t \x01(\tR\x04data\x12\x1d\n" +
 	"\n" +
 	"created_at\x18\n" +
-	" \x01(\tR\tcreatedAt\"\x8b\x02\n" +
+	" \x01(\tR\tcreatedAt\"\x93\x03\n" +
 	"\x11ListEventsRequest\x12\x1f\n" +
 	"\vcontract_id\x18\x01 \x01(\tR\n" +
 	"contractId\x12\x17\n" +
@@ -483,7 +592,12 @@ const file_proto_trident_proto_rawDesc = "" +
 	"\x05limit\x18\a \x01(\rR\x05limit\x12\x18\n" +
 	"\anetwork\x18\b \x01(\tR\anetwork\x12\x1d\n" +
 	"\n" +
-	"event_type\x18\t \x01(\tR\teventType\"x\n" +
+	"event_type\x18\t \x01(\tR\teventType\x12)\n" +
+	"\x10transaction_hash\x18\n" +
+	" \x01(\tR\x0ftransactionHash\x12\x17\n" +
+	"\atopic_2\x18\v \x01(\tR\x06topic2\x12\x17\n" +
+	"\atopic_3\x18\f \x01(\tR\x06topic3\x12)\n" +
+	"\x05order\x18\r \x01(\x0e2\x13.trident.EventOrderR\x05order\"x\n" +
 	"\x12ListEventsResponse\x12&\n" +
 	"\x06events\x18\x01 \x03(\v2\x0e.trident.EventR\x06events\x12\x1f\n" +
 	"\vnext_cursor\x18\x02 \x01(\tR\n" +
@@ -491,12 +605,19 @@ const file_proto_trident_proto_rawDesc = "" +
 	"\bhas_more\x18\x03 \x01(\bR\ahasMore\";\n" +
 	"\x0fGetEventRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x18\n" +
-	"\anetwork\x18\x02 \x01(\tR\anetwork\"j\n" +
+	"\anetwork\x18\x02 \x01(\tR\anetwork\"\x9c\x01\n" +
 	"\x13StreamEventsRequest\x12\x1f\n" +
 	"\vcontract_id\x18\x01 \x01(\tR\n" +
 	"contractId\x12\x17\n" +
 	"\atopic_0\x18\x02 \x01(\tR\x06topic0\x12\x19\n" +
-	"\bstart_id\x18\x03 \x01(\tR\astartId2\xc5\x01\n" +
+	"\bstart_id\x18\x03 \x01(\tR\astartId\x12\x17\n" +
+	"\atopic_2\x18\x04 \x01(\tR\x06topic2\x12\x17\n" +
+	"\atopic_3\x18\x05 \x01(\tR\x06topic3*T\n" +
+	"\n" +
+	"EventOrder\x12\x1b\n" +
+	"\x17EVENT_ORDER_UNSPECIFIED\x10\x00\x12\x13\n" +
+	"\x0fEVENT_ORDER_ASC\x10\x01\x12\x14\n" +
+	"\x10EVENT_ORDER_DESC\x10\x022\xc5\x01\n" +
 	"\x06Events\x12E\n" +
 	"\n" +
 	"ListEvents\x12\x1a.trident.ListEventsRequest\x1a\x1b.trident.ListEventsResponse\x124\n" +
@@ -515,27 +636,30 @@ func file_proto_trident_proto_rawDescGZIP() []byte {
 	return file_proto_trident_proto_rawDescData
 }
 
+var file_proto_trident_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
 var file_proto_trident_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_proto_trident_proto_goTypes = []any{
-	(*Event)(nil),               // 0: trident.Event
-	(*ListEventsRequest)(nil),   // 1: trident.ListEventsRequest
-	(*ListEventsResponse)(nil),  // 2: trident.ListEventsResponse
-	(*GetEventRequest)(nil),     // 3: trident.GetEventRequest
-	(*StreamEventsRequest)(nil), // 4: trident.StreamEventsRequest
+	(EventOrder)(0),             // 0: trident.EventOrder
+	(*Event)(nil),               // 1: trident.Event
+	(*ListEventsRequest)(nil),   // 2: trident.ListEventsRequest
+	(*ListEventsResponse)(nil),  // 3: trident.ListEventsResponse
+	(*GetEventRequest)(nil),     // 4: trident.GetEventRequest
+	(*StreamEventsRequest)(nil), // 5: trident.StreamEventsRequest
 }
 var file_proto_trident_proto_depIdxs = []int32{
-	0, // 0: trident.ListEventsResponse.events:type_name -> trident.Event
-	1, // 1: trident.Events.ListEvents:input_type -> trident.ListEventsRequest
-	3, // 2: trident.Events.GetEvent:input_type -> trident.GetEventRequest
-	4, // 3: trident.Events.StreamEvents:input_type -> trident.StreamEventsRequest
-	2, // 4: trident.Events.ListEvents:output_type -> trident.ListEventsResponse
-	0, // 5: trident.Events.GetEvent:output_type -> trident.Event
-	0, // 6: trident.Events.StreamEvents:output_type -> trident.Event
-	4, // [4:7] is the sub-list for method output_type
-	1, // [1:4] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	0, // 0: trident.ListEventsRequest.order:type_name -> trident.EventOrder
+	1, // 1: trident.ListEventsResponse.events:type_name -> trident.Event
+	2, // 2: trident.Events.ListEvents:input_type -> trident.ListEventsRequest
+	4, // 3: trident.Events.GetEvent:input_type -> trident.GetEventRequest
+	5, // 4: trident.Events.StreamEvents:input_type -> trident.StreamEventsRequest
+	3, // 5: trident.Events.ListEvents:output_type -> trident.ListEventsResponse
+	1, // 6: trident.Events.GetEvent:output_type -> trident.Event
+	1, // 7: trident.Events.StreamEvents:output_type -> trident.Event
+	5, // [5:8] is the sub-list for method output_type
+	2, // [2:5] is the sub-list for method input_type
+	2, // [2:2] is the sub-list for extension type_name
+	2, // [2:2] is the sub-list for extension extendee
+	0, // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_proto_trident_proto_init() }
@@ -548,13 +672,14 @@ func file_proto_trident_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_trident_proto_rawDesc), len(file_proto_trident_proto_rawDesc)),
-			NumEnums:      0,
+			NumEnums:      1,
 			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_proto_trident_proto_goTypes,
 		DependencyIndexes: file_proto_trident_proto_depIdxs,
+		EnumInfos:         file_proto_trident_proto_enumTypes,
 		MessageInfos:      file_proto_trident_proto_msgTypes,
 	}.Build()
 	File_proto_trident_proto = out.File

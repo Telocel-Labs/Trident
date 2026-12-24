@@ -2,9 +2,10 @@
 import Base from '../layouts/Base.astro';
 import { getIndexerStats } from '../lib/api';
 import type { IndexerStats, Network } from '../lib/types';
+import { NETWORK_COOKIE, resolveNetwork } from '../lib/network';
 
 const rawNetwork = Astro.url.searchParams.get('network');
-const network: Network = rawNetwork === 'mainnet' ? 'mainnet' : 'testnet';
+const network: Network = resolveNetwork(rawNetwork, Astro.cookies.get(NETWORK_COOKIE)?.value);
 
 let stats: IndexerStats | null = null;
 let unreachable = false;

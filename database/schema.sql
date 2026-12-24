@@ -29,6 +29,9 @@ CREATE TABLE IF NOT EXISTS soroban_events (
     topic_1             TEXT        GENERATED ALWAYS AS (topics ->> 1) STORED,
     data                JSONB       NOT NULL DEFAULT '{}',
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    -- migration 0047
+    topic_2             TEXT        GENERATED ALWAYS AS (topics ->> 2) STORED,
+    topic_3             TEXT        GENERATED ALWAYS AS (topics ->> 3) STORED,
     PRIMARY KEY (ledger_sequence, id)
 ) PARTITION BY RANGE (ledger_sequence);
 
@@ -50,6 +53,13 @@ CREATE INDEX IF NOT EXISTS idx_soroban_events_contract_topic0  ON soroban_events
     WHERE topic_0 IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_soroban_events_id_desc          ON soroban_events (id DESC);
 CREATE INDEX IF NOT EXISTS idx_soroban_events_ledger_timestamp ON soroban_events (ledger_timestamp DESC);
+-- transaction lookup (0046)
+CREATE INDEX IF NOT EXISTS idx_soroban_events_network_tx       ON soroban_events (network, transaction_hash);
+-- topic positions 2 and 3 (0047)
+CREATE INDEX IF NOT EXISTS idx_soroban_events_contract_topic2  ON soroban_events (contract_id, topic_2, ledger_sequence)
+    WHERE topic_2 IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_soroban_events_contract_topic3  ON soroban_events (contract_id, topic_3, ledger_sequence)
+    WHERE topic_3 IS NOT NULL;
 
 -- ---------------------------------------------------------------------------
 -- system_state

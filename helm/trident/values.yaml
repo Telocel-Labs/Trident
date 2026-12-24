@@ -116,6 +116,40 @@ migrations:
   securityContextUid: 1001
 
 # ---------------------------------------------------------------------------
+# Scheduled database backup (issue #794). Runs scripts/backup.sh (shipped as
+# files/backup.sh) as a CronJob: custom-format pg_dump, optionally encrypted,
+# optionally copied off-site to S3-compatible storage, with the backup metrics
+# pushed to a Pushgateway so TridentDatabaseBackupFailed in monitoring/alerts.yml
+# has something to evaluate. Disabled by default because it needs object-storage
+# credentials; see docs/runbooks/postgres-backup-restore.md for setup, the
+# RPO/RTO targets and the restore procedure.
+# ---------------------------------------------------------------------------
+backup:
+  enabled: false
+  # Daily at 02:00 UTC. A dump-based backup's RPO is one schedule interval.
+  schedule: "0 2 * * *"
+  # Local copies inside the Job's scratch volume are discarded with the pod;
+  # retention of the off-site copies is the bucket's lifecycle policy.
+  retentionDays: 30
+  # Must be at least as new as the server's PostgreSQL major version.
+  image:
+    repository: postgres
+    tag: "16-alpine"
+  # The default image does not ship bash, openssl or the aws CLI, so the Job
+  # installs them at start (needs root and outbound access to the Alpine
+  # mirrors). Set false and point image at your own image containing pg_dump,
+  # bash, openssl and aws for locked-down clusters.
+  installTools: true
+  # Secret holding the optional keys BACKUP_S3_URI (s3://bucket/prefix),
+  # BACKUP_ENCRYPTION_PASSPHRASE, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY,
+  # AWS_DEFAULT_REGION and AWS_ENDPOINT_URL. Without BACKUP_S3_URI no off-site
+  # copy is made; without BACKUP_ENCRYPTION_PASSPHRASE the dump is unencrypted.
+  existingSecret: trident-backup
+  # Base URL of a Prometheus Pushgateway, e.g. http://pushgateway.monitoring:9091
+  pushgatewayUrl: ""
+  nodeSelector: {}
+  tolerations: []
+# ---------------------------------------------------------------------------
 # Indexer — 1 replica (distributed cursor not yet supported)
 # ---------------------------------------------------------------------------
 indexer:

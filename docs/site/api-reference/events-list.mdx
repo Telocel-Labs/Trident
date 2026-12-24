@@ -26,6 +26,10 @@ Requires `X-API-Key` header. See [Authentication](/api-reference/authentication)
 | `contract_id` | `string`  | —        | Filter by Soroban contract address (C… strkey, 56 chars). |
 | `topic_0`     | `string`  | —        | Filter by the first event topic (XDR base64-encoded value, e.g. the symbol `"transfer"`). |
 | `topic_1`     | `string`  | —        | Filter by the second event topic.                                               |
+| `topic2`      | `string`  | —        | Filter by the third event topic, e.g. the recipient address of a SEP-41 transfer. |
+| `topic3`      | `string`  | —        | Filter by the fourth event topic.                                              |
+| `txHash`      | `string`  | —        | Filter by transaction hash (64 hex characters, case-insensitive).             |
+| `order`       | `string`  | `asc`    | `asc` returns the oldest events first, `desc` the newest first.               |
 | `from_ledger` | `integer` | —        | Lower bound of ledger range, inclusive. Must be ≥ 0.                            |
 | `to_ledger`   | `integer` | —        | Upper bound of ledger range, inclusive. Must be ≥ `from_ledger`.              |
 | `event_type`  | `string`  | —        | Filter by event type. One of: `contract`, `system`, `diagnostic`.               |

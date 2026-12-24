@@ -115,6 +115,10 @@ func TestGQLResolve_EventsPassesRESTFilters(t *testing.T) {
 		"contractId": "CABC",
 		"topic0":     "t0",
 		"topic1":     "t1",
+		"topic2":     "t2",
+		"topic3":     "t3",
+		"txHash":     "ab12",
+		"order":      "desc",
 		"eventType":  "contract",
 		"ledgerFrom": 100,
 		"ledgerTo":   200,
@@ -129,6 +133,9 @@ func TestGQLResolve_EventsPassesRESTFilters(t *testing.T) {
 	}
 
 	got := backend.gotQuery
+	if got.Topic2 != "t2" || got.Topic3 != "t3" || got.TxHash != "ab12" || got.Order != "desc" {
+		t.Errorf("topic2/topic3/txHash/order lost: %+v", got)
+	}
 	if got.ContractID != "CABC" || got.Topic0 != "t0" || got.Topic1 != "t1" {
 		t.Errorf("contract/topic filters lost: %+v", got)
 	}

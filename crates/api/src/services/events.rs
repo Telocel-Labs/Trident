@@ -4,15 +4,15 @@ use chrono::{DateTime, Utc};
 use opentelemetry::propagation::Extractor;
 use redis::streams::{StreamReadOptions, StreamReadReply};
 use redis::AsyncCommands;
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, QueryBuilder};
 use tonic::{Request, Response, Status};
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use uuid::Uuid;
 
 use crate::trident::{
-    events_server::Events, Event, GetEventRequest, ListEventsRequest, ListEventsResponse,
-    StreamEventsRequest,
+    events_server::Events, Event, EventOrder, GetEventRequest, ListEventsRequest,
+    ListEventsResponse, StreamEventsRequest,
 };
 
 // ---------------------------------------------------------------------------
@@ -166,16 +166,18 @@ fn validate_list_events(req: &ListEventsRequest) -> Result<(), Status> {
         ));
     }
 
-    if req.topic_0.len() > 128 {
-        return Err(Status::invalid_argument(
-            "topic_0 must be at most 128 characters",
-        ));
-    }
-
-    if req.topic_1.len() > 128 {
-        return Err(Status::invalid_argument(
-            "topic_1 must be at most 128 characters",
-        ));
+    for (name, value) in [
+        ("topic_0", &req.topic_0),
+        ("topic_1", &req.topic_1),
+        ("topic_2", &req.topic_2),
+        ("topic_3", &req.topic_3),
+        ("transaction_hash", &req.transaction_hash),
+    ] {
+        if value.len() > 128 {
+            return Err(Status::invalid_argument(format!(
+                "{name} must be at most 128 characters"
+            )));
+        }
     }
 
     if req.network.len() > 64 {
@@ -221,57 +223,186 @@ fn resolve_network(network: &str) -> &str {
 }
 
 // ---------------------------------------------------------------------------
-// Pagination cursor (issue #603)
+// Pagination cursor (issues #603, #999, #1002)
 // ---------------------------------------------------------------------------
 //
-// `list_events` keyset-paginates on `(ledger_sequence, event_index)` — see the
-// `ORDER BY`/`WHERE (ledger_sequence, event_index) > ($7, $8)` clause below.
-// The cursor's job is only to carry that pair from one page to the next.
+// `list_events` keyset-paginates on `(ledger_sequence, transaction_hash,
+// event_index)`. Within a network that is the natural key of `soroban_events`
+// (migration 0025), so the order is total: no two rows tie, and a page
+// boundary cannot fall between rows the next page is unable to tell apart.
+// `event_index` alone does not achieve that, because it is a position within a
+// transaction and every transaction in a ledger starts again from 0 (#999).
 //
-// Previously the cursor was the last row's bare `id`, and resolving it meant
-// `SELECT ledger_sequence, event_index FROM soroban_events WHERE id = $1` — a
-// lookup by `id` alone, which cannot use the partitioned primary key
-// `(ledger_sequence, id)` and so probes every partition via the global
-// `idx_soroban_events_id_desc` index on every page after the first.
+// The cursor carries that position plus the direction it was issued for.
+// Decoding is pure string parsing, so resolving a page costs no query (#603),
+// and because `ledger_sequence` is known up front the scan can be pruned to
+// the partitions at or beyond it. The token stays opaque to callers: the Go
+// layer's `cursor.Encode`/`cursor.Decode` wraps it without inspecting it.
 //
-// Encoding `ledger_sequence` (and `event_index`, the other half of the
-// keyset) directly into the cursor removes that lookup entirely: decoding
-// the cursor is now pure string parsing, and the values it yields feed
-// straight into the same `WHERE` clause `list_events` already had, which can
-// prune to a single partition because `ledger_sequence` is known up front.
-// The cursor stays opaque to callers — this is an internal format change to
-// the token wrapped by the Go layer's `cursor.Encode`/`cursor.Decode`
-// (services/api/cursor/cursor.go), which never inspects the token's
-// contents, so no documented API contract changes.
+// Format: `<a|d>_<ledger_sequence>_<transaction_hash>_<event_index>`.
 const CURSOR_SEPARATOR: char = '_';
 
-/// Encode a `(ledger_sequence, event_index)` keyset position as this
-/// service's raw pagination token.
-fn encode_events_cursor(ledger_sequence: i64, event_index: i32) -> String {
-    format!("{ledger_sequence}{CURSOR_SEPARATOR}{event_index}")
+/// Page direction through the event order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortOrder {
+    Asc,
+    Desc,
 }
 
-/// Decode a cursor produced by [`encode_events_cursor`]. Returns an error for
-/// anything else, including the bare-UUID cursors this service issued before
-/// issue #603 — those referred to a specific row that may since have aged out
-/// of retention, and re-deriving `(ledger_sequence, event_index)` from one
-/// would require the very lookup this change exists to remove. A client
-/// holding a pre-#603 cursor gets a clear "start over" error instead of a
-/// silently different page.
+impl SortOrder {
+    #[allow(clippy::result_large_err)]
+    fn from_request(order: i32) -> Result<Self, Status> {
+        match EventOrder::try_from(order) {
+            Ok(EventOrder::Unspecified | EventOrder::Asc) => Ok(Self::Asc),
+            Ok(EventOrder::Desc) => Ok(Self::Desc),
+            Err(_) => Err(Status::invalid_argument("order must be one of: asc, desc")),
+        }
+    }
+
+    fn cursor_tag(self) -> &'static str {
+        match self {
+            Self::Asc => "a",
+            Self::Desc => "d",
+        }
+    }
+}
+
+/// A row's position in the event order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EventPosition {
+    ledger_sequence: i64,
+    transaction_hash: String,
+    event_index: i32,
+}
+
+/// Encode a position as this service's raw pagination token.
+fn encode_events_cursor(order: SortOrder, position: &EventPosition) -> String {
+    format!(
+        "{tag}{sep}{ledger}{sep}{tx}{sep}{index}",
+        tag = order.cursor_tag(),
+        sep = CURSOR_SEPARATOR,
+        ledger = position.ledger_sequence,
+        tx = position.transaction_hash,
+        index = position.event_index,
+    )
+}
+
+/// Decode a cursor produced by [`encode_events_cursor`] for the same `order`.
+///
+/// Tokens issued before #999 (`<ledger_sequence>_<event_index>`) name no
+/// transaction, so the position they stood for cannot be recovered. They are
+/// rejected with a "start again" error rather than resumed from a guess that
+/// would skip or repeat events. Bare-UUID cursors from before #603 are
+/// rejected as malformed, as they already were.
 #[allow(clippy::result_large_err)]
-fn decode_events_cursor(cursor: &str) -> Result<(i64, i32), Status> {
-    let (seq_part, idx_part) = cursor
-        .split_once(CURSOR_SEPARATOR)
-        .ok_or_else(|| Status::invalid_argument("cursor is not a valid pagination cursor"))?;
+fn decode_events_cursor(cursor: &str, order: SortOrder) -> Result<EventPosition, Status> {
+    let malformed = || Status::invalid_argument("cursor is not a valid pagination cursor");
 
-    let ledger_sequence: i64 = seq_part
-        .parse()
-        .map_err(|_| Status::invalid_argument("cursor is not a valid pagination cursor"))?;
-    let event_index: i32 = idx_part
-        .parse()
-        .map_err(|_| Status::invalid_argument("cursor is not a valid pagination cursor"))?;
+    let (tag, rest) = cursor.split_once(CURSOR_SEPARATOR).ok_or_else(malformed)?;
 
-    Ok((ledger_sequence, event_index))
+    let issued_for = match tag {
+        "a" => SortOrder::Asc,
+        "d" => SortOrder::Desc,
+        _ if tag.parse::<i64>().is_ok() && rest.parse::<i32>().is_ok() => {
+            return Err(Status::invalid_argument(
+                "cursor was issued by an older API version and is no longer supported; \
+                 restart pagination without a cursor",
+            ));
+        }
+        _ => return Err(malformed()),
+    };
+
+    let (ledger, rest) = rest.split_once(CURSOR_SEPARATOR).ok_or_else(malformed)?;
+    let (tx, index) = rest.rsplit_once(CURSOR_SEPARATOR).ok_or_else(malformed)?;
+    if tx.is_empty() {
+        return Err(malformed());
+    }
+    let position = EventPosition {
+        ledger_sequence: ledger.parse().map_err(|_| malformed())?,
+        transaction_hash: tx.to_string(),
+        event_index: index.parse().map_err(|_| malformed())?,
+    };
+
+    if issued_for != order {
+        return Err(Status::invalid_argument(
+            "cursor was issued for a different order; \
+             use the same order for every page or restart without a cursor",
+        ));
+    }
+
+    Ok(position)
+}
+
+/// Build the `list_events` query.
+///
+/// Only the filters the caller supplied become predicates, so the planner sees
+/// plain equalities and can match them to an index, including the partial
+/// topic indexes. `req` must already have passed [`validate_list_events`].
+fn build_list_events_query<'a>(
+    req: &'a ListEventsRequest,
+    network: &'a str,
+    order: SortOrder,
+    after: Option<&'a EventPosition>,
+    limit: i64,
+) -> QueryBuilder<'a, Postgres> {
+    let mut query = QueryBuilder::new(
+        "SELECT id, contract_id, ledger_sequence, ledger_timestamp, \
+         transaction_hash, event_index, event_type, topics, data, created_at \
+         FROM soroban_events WHERE network = ",
+    );
+    query.push_bind(network);
+
+    // Column names are literals from this list; only values come from callers.
+    for (column, value) in [
+        ("contract_id", &req.contract_id),
+        ("transaction_hash", &req.transaction_hash),
+        ("topic_0", &req.topic_0),
+        ("topic_1", &req.topic_1),
+        ("topic_2", &req.topic_2),
+        ("topic_3", &req.topic_3),
+        ("event_type", &req.event_type),
+    ] {
+        if !value.is_empty() {
+            query.push(format_args!(" AND {column} = "));
+            query.push_bind(value.as_str());
+        }
+    }
+
+    if req.ledger_from != 0 {
+        query.push(" AND ledger_sequence >= ");
+        query.push_bind(req.ledger_from as i64);
+    }
+    if req.ledger_to != 0 {
+        query.push(" AND ledger_sequence <= ");
+        query.push_bind(req.ledger_to as i64);
+    }
+
+    let (comparison, direction) = match order {
+        SortOrder::Asc => (">", "ASC"),
+        SortOrder::Desc => ("<", "DESC"),
+    };
+    if let Some(position) = after {
+        // Implied by the row comparison, but partition pruning only considers
+        // plain comparisons on the partition key.
+        query.push(format_args!(" AND ledger_sequence {comparison}= "));
+        query.push_bind(position.ledger_sequence);
+        query.push(format_args!(
+            " AND (ledger_sequence, transaction_hash, event_index) {comparison} ("
+        ));
+        query.push_bind(position.ledger_sequence);
+        query.push(", ");
+        query.push_bind(position.transaction_hash.as_str());
+        query.push(", ");
+        query.push_bind(position.event_index);
+        query.push(")");
+    }
+
+    query.push(format_args!(
+        " ORDER BY ledger_sequence {direction}, transaction_hash {direction}, \
+         event_index {direction} LIMIT "
+    ));
+    query.push_bind(limit);
+    query
 }
 
 // ---------------------------------------------------------------------------
@@ -281,11 +412,26 @@ fn decode_events_cursor(cursor: &str) -> Result<(i64, i32), Status> {
 /// What one subscriber asked for.
 struct StreamSubscription {
     contract_id: String,
-    topic_0: Option<String>,
+    topics: TopicFilter,
     /// Validated Redis stream ID to read from.
     start_id: String,
     /// Network the subscriber is entitled to; `None` means unrestricted.
     network: Option<String>,
+}
+
+/// Exact-match filters by topic position. An empty value matches anything.
+struct TopicFilter(Vec<(usize, String)>);
+
+impl TopicFilter {
+    fn new(filters: impl IntoIterator<Item = (usize, String)>) -> Self {
+        Self(filters.into_iter().filter(|(_, v)| !v.is_empty()).collect())
+    }
+
+    fn matches(&self, topics: &[String]) -> bool {
+        self.0
+            .iter()
+            .all(|(position, wanted)| topics.get(*position) == Some(wanted))
+    }
 }
 
 /// Read one field of a stream entry as a string, defaulting to empty.
@@ -333,7 +479,7 @@ async fn run_stream_consumer(
 ) {
     let StreamSubscription {
         contract_id,
-        topic_0,
+        topics: topic_filter,
         start_id,
         network,
     } = subscription;
@@ -368,10 +514,8 @@ async fn run_stream_consumer(
                             serde_json::from_str(&entry_field(&entry, "topics"))
                                 .unwrap_or_default();
 
-                        if let Some(ref t0) = topic_0 {
-                            if topics.first().map(String::as_str) != Some(t0.as_str()) {
-                                continue;
-                            }
+                        if !topic_filter.matches(&topics) {
+                            continue;
                         }
 
                         let event = Event {
@@ -437,52 +581,34 @@ impl Events for EventsServiceImpl {
             let limit = req.limit.clamp(1, 200) as i64;
             let network = resolve_network(&req.network);
 
-            let (cursor_seq, cursor_idx): (Option<i64>, Option<i32>) = if req.cursor.is_empty() {
-                (None, None)
+            let order = SortOrder::from_request(req.order)?;
+
+            let after = if req.cursor.is_empty() {
+                None
             } else {
-                let (seq, idx) = decode_events_cursor(&req.cursor)?;
-                (Some(seq), Some(idx))
+                Some(decode_events_cursor(&req.cursor, order)?)
             };
 
-            let rows: Vec<EventRow> = sqlx::query_as(
-                r#"
-                SELECT id, contract_id, ledger_sequence, ledger_timestamp,
-                       transaction_hash, event_index, event_type, topics, data, created_at
-                FROM soroban_events
-                WHERE
-                    network = $1
-                    AND ($2::text = '' OR contract_id = $2)
-                    AND ($3::text = '' OR topic_0 = $3)
-                    AND ($4::text = '' OR topic_1 = $4)
-                    AND ($5::bigint = 0 OR ledger_sequence >= $5)
-                    AND ($6::bigint = 0 OR ledger_sequence <= $6)
-                    AND (
-                        $7::bigint IS NULL
-                        OR (ledger_sequence, event_index) > ($7, $8)
-                    )
-                    AND ($10::text = '' OR event_type = $10)
-                ORDER BY ledger_sequence ASC, event_index ASC
-                LIMIT $9
-                "#,
-            )
-            .bind(network)
-            .bind(&req.contract_id)
-            .bind(&req.topic_0)
-            .bind(&req.topic_1)
-            .bind(req.ledger_from as i64)
-            .bind(req.ledger_to as i64)
-            .bind(cursor_seq)
-            .bind(cursor_idx)
-            .bind(limit)
-            .bind(&req.event_type)
-            .fetch_all(&db)
-            .await
-            .map_err(db_err)?;
+            let rows: Vec<EventRow> =
+                build_list_events_query(&req, network, order, after.as_ref(), limit)
+                    .build_query_as()
+                    .fetch_all(&db)
+                    .await
+                    .map_err(db_err)?;
 
             let has_more = rows.len() as i64 == limit;
             let next_cursor = if has_more {
                 rows.last()
-                    .map(|r| encode_events_cursor(r.ledger_sequence, r.event_index))
+                    .map(|r| {
+                        encode_events_cursor(
+                            order,
+                            &EventPosition {
+                                ledger_sequence: r.ledger_sequence,
+                                transaction_hash: r.transaction_hash.clone(),
+                                event_index: r.event_index,
+                            },
+                        )
+                    })
                     .unwrap_or_default()
             } else {
                 String::new()
@@ -571,11 +697,7 @@ impl Events for EventsServiceImpl {
         }
 
         let contract_id = req.contract_id;
-        let topic_0_filter = if req.topic_0.is_empty() {
-            None
-        } else {
-            Some(req.topic_0)
-        };
+        let topics = TopicFilter::new([(0, req.topic_0), (2, req.topic_2), (3, req.topic_3)]);
 
         // Resume from where the client left off when it supplies a start_id
         // (issue #236); otherwise tail the stream live.
@@ -588,7 +710,7 @@ impl Events for EventsServiceImpl {
             tx,
             StreamSubscription {
                 contract_id,
-                topic_0: topic_0_filter,
+                topics,
                 start_id: last_id,
                 network,
             },
@@ -851,10 +973,16 @@ mod tests {
         // parsing, not a database round trip. Before #603 there was no
         // equivalent client-side call at all — the lookup happened inside
         // list_events itself, invisibly, on every page after the first.
-        let (seq, idx) = decode_events_cursor(&first_page.next_cursor)
+        let position = decode_events_cursor(&first_page.next_cursor, SortOrder::Asc)
             .expect("service-issued cursor must decode with no DB access");
-        assert!(seq > 0, "expected a real ledger_sequence, got {seq}");
-        assert!(idx >= 0);
+        assert_eq!(
+            position.ledger_sequence as u64,
+            first_page.events[0].ledger_sequence
+        );
+        assert_eq!(
+            position.transaction_hash,
+            first_page.events[0].transaction_hash
+        );
 
         // The second page then runs exactly one soroban_events query — same
         // as the first page — confirming no hidden lookup query was reintroduced.
@@ -1031,11 +1159,9 @@ mod tests {
 
     // Issue #603: the cursor format changed from a bare event id (requiring a
     // WHERE id = $1 lookup that cannot use the partitioned primary key) to an
-    // encoded (ledger_sequence, event_index) pair. A pre-#603 bare-UUID cursor
-    // must now fail cleanly rather than silently mis-paginate: decode_events_cursor
-    // requires a CURSOR_SEPARATOR the UUID's own hyphens never produce, since
-    // splitting on '_' never finds one in a UUID string, so this is exercised
-    // both directly below and end-to-end here.
+    // encoded position. A pre-#603 bare-UUID cursor must fail cleanly rather than
+    // silently mis-paginate: decode_events_cursor requires a CURSOR_SEPARATOR,
+    // which a UUID never contains. Exercised directly below and end-to-end here.
     #[tokio::test]
     async fn list_events_with_pre_603_uuid_cursor_returns_invalid_argument() {
         let (db_url, redis_url) = require_services!();
@@ -1053,16 +1179,26 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 
-    // Proves issue #603's actual fix at the unit level, independent of a
-    // database: decoding a cursor this service encoded recovers the exact
-    // (ledger_sequence, event_index) pair, with no DB round trip involved at
-    // all — encode_events_cursor/decode_events_cursor never touch `db`.
+    fn position(ledger_sequence: i64, transaction_hash: &str, event_index: i32) -> EventPosition {
+        EventPosition {
+            ledger_sequence,
+            transaction_hash: transaction_hash.to_string(),
+            event_index,
+        }
+    }
+
+    // Proves issue #603's fix at the unit level: decoding a cursor recovers the
+    // exact position with no DB round trip involved at all.
     #[test]
-    fn events_cursor_round_trips_ledger_sequence_and_event_index() {
-        let encoded = encode_events_cursor(59_600_000, 3);
-        let (seq, idx) = decode_events_cursor(&encoded).expect("valid cursor should decode");
-        assert_eq!(seq, 59_600_000);
-        assert_eq!(idx, 3);
+    fn events_cursor_round_trips_every_ordering_column() {
+        // The last hash contains the separator, which the decoder must tolerate.
+        for tx in ["a".repeat(64).as_str(), "tx_with_separators_1"] {
+            for order in [SortOrder::Asc, SortOrder::Desc] {
+                let expected = position(59_600_000, tx, 3);
+                let encoded = encode_events_cursor(order, &expected);
+                assert_eq!(decode_events_cursor(&encoded, order).unwrap(), expected);
+            }
+        }
     }
 
     #[test]
@@ -1070,17 +1206,342 @@ mod tests {
         for bad in [
             "",
             "not-a-valid-cursor",
-            "59600000",     // missing the event_index half
-            "59600000_",    // empty event_index half
-            "_3",           // empty ledger_sequence half
-            "abc_3",        // non-numeric ledger_sequence
-            "59600000_abc", // non-numeric event_index
-            "59600000_3_4", // extra segment
+            "59600000",
+            "59600000_",
+            "_3",
+            "abc_3",
+            "59600000_abc",
+            "a_59600000_3",       // no transaction hash
+            "a_59600000__3",      // empty transaction hash
+            "a_abc_deadbeef_3",   // non-numeric ledger_sequence
+            "a_596_deadbeef_abc", // non-numeric event_index
+            "x_596_deadbeef_3",   // unknown direction
         ] {
-            assert!(
-                decode_events_cursor(bad).is_err(),
-                "expected {bad:?} to be rejected as a malformed cursor"
-            );
+            let err = decode_events_cursor(bad, SortOrder::Asc).unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{bad:?}");
+        }
+    }
+
+    // Issue #999: a `<ledger>_<index>` cursor cannot be resumed correctly, so the
+    // caller is told to restart rather than given a generic parse error.
+    #[test]
+    fn events_cursor_from_before_999_asks_the_caller_to_restart() {
+        let err = decode_events_cursor("59600000_3", SortOrder::Asc).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(err.message().contains("restart pagination"), "{err}");
+    }
+
+    #[test]
+    fn events_cursor_is_rejected_for_the_other_order() {
+        for (issued, requested) in [
+            (SortOrder::Asc, SortOrder::Desc),
+            (SortOrder::Desc, SortOrder::Asc),
+        ] {
+            let cursor = encode_events_cursor(issued, &position(100, "deadbeef", 0));
+            let err = decode_events_cursor(&cursor, requested).unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+            assert!(err.message().contains("different order"), "{err}");
+        }
+    }
+
+    #[test]
+    fn unknown_order_value_is_rejected() {
+        let err = SortOrder::from_request(99).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(SortOrder::from_request(0).unwrap(), SortOrder::Asc);
+    }
+
+    #[test]
+    fn topic_filter_matches_by_position() {
+        let topics: Vec<String> = ["transfer", "GFROM", "GTO"].map(String::from).into();
+        let filter = |filters: &[(usize, &str)]| {
+            TopicFilter::new(filters.iter().map(|(i, v)| (*i, v.to_string())))
+        };
+
+        assert!(filter(&[]).matches(&topics));
+        assert!(filter(&[(0, ""), (2, ""), (3, "")]).matches(&topics));
+        assert!(filter(&[(0, "transfer"), (2, "GTO")]).matches(&topics));
+        assert!(!filter(&[(0, "mint"), (2, "GTO")]).matches(&topics));
+        // The value is present, but at another position.
+        assert!(!filter(&[(2, "GFROM")]).matches(&topics));
+        // The event has no topic at this position.
+        assert!(!filter(&[(3, "GTO")]).matches(&topics));
+    }
+
+    async fn insert_event(
+        pool: &PgPool,
+        contract_id: &str,
+        ledger: i64,
+        tx: &str,
+        index: i32,
+        topics: serde_json::Value,
+    ) {
+        sqlx::query(
+            r#"
+            INSERT INTO soroban_events
+                (contract_id, network, ledger_sequence, ledger_timestamp, transaction_hash,
+                 event_index, event_type, topics, data)
+            VALUES ($1, 'testnet', $2, NOW(), $3, $4, 'contract', $5, '{}')
+            "#,
+        )
+        .bind(contract_id)
+        .bind(ledger)
+        .bind(tx)
+        .bind(index)
+        .bind(topics)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    fn event_key(event: &Event) -> (u64, String, u32) {
+        (
+            event.ledger_sequence,
+            event.transaction_hash.clone(),
+            event.event_index,
+        )
+    }
+
+    /// Follow `next_cursor` from `req` until the last page.
+    async fn collect_pages(
+        svc: &EventsServiceImpl,
+        mut req: ListEventsRequest,
+    ) -> Vec<(u64, String, u32)> {
+        let mut keys = Vec::new();
+        loop {
+            let page = svc
+                .list_events(Request::new(req.clone()))
+                .await
+                .unwrap()
+                .into_inner();
+            keys.extend(page.events.iter().map(event_key));
+            if !page.has_more {
+                return keys;
+            }
+            req.cursor = page.next_cursor;
+        }
+    }
+
+    /// One ledger, three transactions, three events each: every event_index
+    /// ties across the transactions. Returns the keys in ascending order.
+    async fn seed_tied_ledger(pool: &PgPool, contract_id: &str) -> Vec<(u64, String, u32)> {
+        let run = Uuid::new_v4().simple().to_string();
+        let mut keys = Vec::new();
+        // Inserted out of order so the result cannot be insertion order.
+        for index in [2, 0, 1] {
+            for tx in ["c", "a", "b"] {
+                let hash = format!("{tx}{run}");
+                insert_event(
+                    pool,
+                    contract_id,
+                    500,
+                    &hash,
+                    index,
+                    serde_json::json!(["t"]),
+                )
+                .await;
+                keys.push((500, hash, index as u32));
+            }
+        }
+        keys.sort();
+        keys
+    }
+
+    #[tokio::test]
+    async fn list_events_pages_through_tied_event_indexes_without_skipping() {
+        let (db_url, redis_url) = require_services!();
+        let pool = PgPool::connect(&db_url).await.unwrap();
+        let svc = make_svc(&db_url, &redis_url).await;
+        let contract_id = format!("CONTRACT_TIES_{}", Uuid::new_v4());
+        let expected = seed_tied_ledger(&pool, &contract_id).await;
+        assert_eq!(expected.len(), 9);
+
+        let req = ListEventsRequest {
+            contract_id,
+            network: "testnet".to_string(),
+            limit: 1,
+            ..Default::default()
+        };
+        assert_eq!(collect_pages(&svc, req.clone()).await, expected);
+        assert_eq!(collect_pages(&svc, req).await, expected);
+    }
+
+    #[tokio::test]
+    async fn list_events_desc_returns_every_event_once_newest_first() {
+        let (db_url, redis_url) = require_services!();
+        let pool = PgPool::connect(&db_url).await.unwrap();
+        let svc = make_svc(&db_url, &redis_url).await;
+        let contract_id = format!("CONTRACT_DESC_{}", Uuid::new_v4());
+        let mut expected = seed_tied_ledger(&pool, &contract_id).await;
+        let newest = format!("0{}", Uuid::new_v4().simple());
+        insert_event(
+            &pool,
+            &contract_id,
+            501,
+            &newest,
+            0,
+            serde_json::json!(["t"]),
+        )
+        .await;
+        expected.push((501, newest, 0));
+        expected.reverse();
+
+        for limit in [1, 4, 200] {
+            let req = ListEventsRequest {
+                contract_id: contract_id.clone(),
+                network: "testnet".to_string(),
+                limit,
+                order: EventOrder::Desc as i32,
+                ..Default::default()
+            };
+            assert_eq!(collect_pages(&svc, req).await, expected, "limit {limit}");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_events_rejects_a_cursor_from_the_other_order() {
+        let (db_url, redis_url) = require_services!();
+        let pool = PgPool::connect(&db_url).await.unwrap();
+        let svc = make_svc(&db_url, &redis_url).await;
+        let contract_id = format!("CONTRACT_MIXED_{}", Uuid::new_v4());
+        seed_tied_ledger(&pool, &contract_id).await;
+
+        let mut req = ListEventsRequest {
+            contract_id,
+            network: "testnet".to_string(),
+            limit: 1,
+            ..Default::default()
+        };
+        let page = svc.list_events(Request::new(req.clone())).await.unwrap();
+        req.cursor = page.into_inner().next_cursor;
+        req.order = EventOrder::Desc as i32;
+
+        let err = svc.list_events(Request::new(req)).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn list_events_cursor_is_stable_when_later_ledgers_are_appended() {
+        let (db_url, redis_url) = require_services!();
+        let pool = PgPool::connect(&db_url).await.unwrap();
+        let svc = make_svc(&db_url, &redis_url).await;
+        let contract_id = format!("CONTRACT_APPEND_{}", Uuid::new_v4());
+        let expected = seed_tied_ledger(&pool, &contract_id).await;
+
+        let mut req = ListEventsRequest {
+            contract_id: contract_id.clone(),
+            network: "testnet".to_string(),
+            limit: 4,
+            ..Default::default()
+        };
+        let first = svc
+            .list_events(Request::new(req.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        req.cursor = first.next_cursor;
+
+        let mut next_pages = Vec::new();
+        for appended in [false, true] {
+            if appended {
+                let tx = format!("0{}", Uuid::new_v4().simple());
+                insert_event(&pool, &contract_id, 501, &tx, 0, serde_json::json!(["t"])).await;
+            }
+            let page = svc
+                .list_events(Request::new(req.clone()))
+                .await
+                .unwrap()
+                .into_inner();
+            next_pages.push(page.events.iter().map(event_key).collect::<Vec<_>>());
+        }
+
+        assert_eq!(next_pages[0], expected[4..8]);
+        assert_eq!(next_pages[0], next_pages[1]);
+    }
+
+    #[tokio::test]
+    async fn list_events_filters_by_transaction_hash() {
+        let (db_url, redis_url) = require_services!();
+        let pool = PgPool::connect(&db_url).await.unwrap();
+        let svc = make_svc(&db_url, &redis_url).await;
+        let contract_id = format!("CONTRACT_TX_{}", Uuid::new_v4());
+        let seeded = seed_tied_ledger(&pool, &contract_id).await;
+        let wanted = seeded[3].1.clone();
+        // The same transaction also emits from a second contract.
+        let other_contract = format!("CONTRACT_TX_OTHER_{}", Uuid::new_v4());
+        insert_event(
+            &pool,
+            &other_contract,
+            500,
+            &wanted,
+            3,
+            serde_json::json!(["t"]),
+        )
+        .await;
+
+        let mut req = ListEventsRequest {
+            transaction_hash: wanted.clone(),
+            network: "testnet".to_string(),
+            limit: 200,
+            ..Default::default()
+        };
+        let indexes: Vec<_> = (0..4).map(|i| (500, wanted.clone(), i)).collect();
+        assert_eq!(collect_pages(&svc, req.clone()).await, indexes);
+
+        req.contract_id = contract_id;
+        assert_eq!(collect_pages(&svc, req.clone()).await, indexes[..3]);
+
+        req.network = "mainnet".to_string();
+        assert!(collect_pages(&svc, req).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_events_filters_by_each_topic_position() {
+        let (db_url, redis_url) = require_services!();
+        let pool = PgPool::connect(&db_url).await.unwrap();
+        let svc = make_svc(&db_url, &redis_url).await;
+        let contract_id = format!("CONTRACT_TOPICS_{}", Uuid::new_v4());
+        let tx = Uuid::new_v4().simple().to_string();
+        for (index, topics) in [
+            serde_json::json!(["transfer", "GA", "GB", "USDC"]),
+            serde_json::json!(["transfer", "GB", "GA", "USDC"]),
+            serde_json::json!(["transfer", "GA", "GB", "EURC"]),
+            serde_json::json!(["mint", "GA", "GB"]),
+            serde_json::json!(["mint"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            insert_event(&pool, &contract_id, 500, &tx, index as i32, topics).await;
+        }
+
+        for (filters, expected) in [
+            (["transfer", "", "", ""], vec![0, 1, 2]),
+            (["", "GA", "", ""], vec![0, 2, 3]),
+            (["", "", "GB", ""], vec![0, 2, 3]),
+            (["", "", "", "USDC"], vec![0, 1]),
+            (["transfer", "", "GB", ""], vec![0, 2]),
+            (["transfer", "GA", "GB", "EURC"], vec![2]),
+            (["mint", "", "", "USDC"], vec![]),
+            (["", "", "GC", ""], vec![]),
+        ] {
+            let [topic_0, topic_1, topic_2, topic_3] = filters.map(String::from);
+            let keys = collect_pages(
+                &svc,
+                ListEventsRequest {
+                    contract_id: contract_id.clone(),
+                    network: "testnet".to_string(),
+                    limit: 200,
+                    topic_0,
+                    topic_1,
+                    topic_2,
+                    topic_3,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let indexes: Vec<u32> = keys.into_iter().map(|k| k.2).collect();
+            assert_eq!(indexes, expected, "{filters:?}");
         }
     }
 
@@ -1121,6 +1582,7 @@ mod tests {
             contract_id: "CTEST_STREAM".to_string(),
             topic_0: String::new(),
             start_id: String::new(),
+            ..Default::default()
         });
 
         let mut stream = svc.stream_events(req).await.unwrap().into_inner();
@@ -1237,6 +1699,7 @@ mod tests {
             contract_id: contract.clone(),
             topic_0: String::new(),
             start_id: resume_from,
+            ..Default::default()
         });
         let mut stream = svc.stream_events(req).await.unwrap().into_inner();
 
@@ -1268,7 +1731,7 @@ mod tests {
             tx,
             StreamSubscription {
                 contract_id: "CTEST_CANCEL".to_string(),
-                topic_0: None,
+                topics: TopicFilter::new([]),
                 start_id: "$".to_string(),
                 network: None,
             },

@@ -17,6 +17,16 @@ npm run perf-test -- \
 
 Exit code 0 = all budgets met. Exit code 1 = budget exceeded.
 
+### Baseline and regression check
+
+`PERFORMANCE_BUDGET.md` says any regression above 10% fails. Record a baseline from a real testnet run and commit it:
+
+```bash
+npm run perf-test -- --api-url https://api.testnet.trident.dev --api-key YOUR_API_KEY --write-baseline perf-baseline.json
+```
+
+When `perf-baseline.json` exists in the working directory (or `--baseline <file>` is given), later runs also fail if any measurement is more than 10% above its recorded value.
+
 ### CI Testing
 
 Performance tests run automatically:
@@ -24,7 +34,7 @@ Performance tests run automatically:
 - **Trigger**: Manual via `workflow_dispatch` with custom API URL
 - **Budget**: See `PERFORMANCE_BUDGET.md`
 
-Failures create comments on related PRs/issues.
+A failing run fails the `explorer-perf` job, which the nightly workflow's `notify-failure` job reports (run summary, error annotation and the ops webhook when `NIGHTLY_ALERT_WEBHOOK_URL` is configured). The workflow runs on a schedule, so there is no PR/issue to comment on.
 
 ## Files
 
@@ -34,7 +44,7 @@ Failures create comments on related PRs/issues.
 | `SCALE_BOTTLENECKS.md` | Known issues and mitigation strategies |
 | `scripts/perf-test.ts` | Node.js test suite (run locally or in CI) |
 | `.github/workflows/nightly.yml` (`explorer-perf` job) | Nightly scheduled GitHub Actions workflow |
-| `.lighthouserc.json` | Lighthouse CI config (optional, future) |
+| `.lighthouserc.json` / `.lighthouse.config.cjs` | Lighthouse CI config and the Lighthouse settings it points at (run `lhci` from the repo root) |
 
 ## Measurement
 

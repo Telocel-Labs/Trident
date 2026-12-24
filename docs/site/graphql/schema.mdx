@@ -78,10 +78,14 @@ type Query {
     contractId: String
     topic0: String
     topic1: String
+    topic2: String
+    topic3: String
+    txHash: String
     fromLedger: Int
     toLedger: Int
     first: Int
     after: String
+    order: String
   ): EventConnection!
 
   event(id: ID!): SorobanEvent

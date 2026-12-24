@@ -78,7 +78,7 @@ describe("GraphQLTransport", () => {
     expect(event.topics).toContain("transfer");
   });
 
-  it("sends the eventType filter", async () => {
+  it("sends every filter it is given", async () => {
     let body: { query: string; variables: Record<string, unknown> } | undefined;
     server.use(
       http.post("http://localhost:3000/graphql", async ({ request }) => {
@@ -95,10 +95,25 @@ describe("GraphQLTransport", () => {
       transport: "graphql",
     });
 
-    await client.queryEvents({ eventType: "diagnostic" });
+    await client.queryEvents({
+      eventType: "diagnostic",
+      topic2: "GTO",
+      topic3: "USDC",
+      txHash: "ab12",
+      order: "desc",
+    });
 
     expect(body?.variables.eventType).toBe("diagnostic");
     expect(body?.query).toContain("eventType: $eventType");
+    expect(body?.variables).toMatchObject({
+      topic2: "GTO",
+      topic3: "USDC",
+      txHash: "ab12",
+      order: "desc",
+    });
+    for (const name of ["topic2", "topic3", "txHash", "order"]) {
+      expect(body?.query).toContain(`${name}: $${name}`);
+    }
   });
 
   it("should handle GraphQL errors", async () => {

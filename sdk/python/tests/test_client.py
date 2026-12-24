@@ -58,6 +58,10 @@ class TestQueryEvents:
             client.query_events(
                 contract_id="CABC",
                 topic_0="transfer",
+                topic_2="GTO",
+                topic_3="USDC",
+                tx_hash="ab12",
+                order="desc",
                 ledger_from=10,
                 ledger_to=20,
                 limit=100,
@@ -66,6 +70,10 @@ class TestQueryEvents:
         params = kwargs["params"]
         assert params["contractId"] == "CABC"
         assert params["topic0"] == "transfer"
+        assert params["topic2"] == "GTO"
+        assert params["topic3"] == "USDC"
+        assert params["txHash"] == "ab12"
+        assert params["order"] == "desc"
         assert params["ledgerFrom"] == 10
         assert params["ledgerTo"] == 20
         assert params["limit"] == 100

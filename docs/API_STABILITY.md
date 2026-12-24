@@ -44,7 +44,9 @@ Trident commits that all endpoints listed below are **stable and frozen**. Any v
 
 ### 2.2 Keyset Pagination Semantics
 - All paginated endpoints return `events` (or item list), `next_cursor`, and `has_more: boolean`.
-- Cursors are opaque base64 tokens encoding `(ledger_sequence, event_id)` ensuring stable deterministic sorting and zero duplicate/skipped records during active ingestion.
+- Cursors are opaque base64 tokens. For `GET /v1/events` they encode the sort order and the last row's `(ledger_sequence, transaction_hash, event_index)`, which is unique within a network, so no event is skipped or repeated during active ingestion.
+- An events cursor is only valid with the `order` it was issued for. Using it with the other order returns `400 INVALID_ARGUMENT`.
+- **Events cursors issued before issue #999** encoded only `(ledger_sequence, event_index)`. That does not identify one event, so they cannot be resumed without skipping or repeating events. They return `400 INVALID_ARGUMENT` with a message asking the caller to restart pagination without a cursor.
 - `limit` parameter supports values between `1` and `200` (default `50`).
 
 ### 2.3 Error Envelope & Codes

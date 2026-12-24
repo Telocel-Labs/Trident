@@ -68,15 +68,48 @@ Produces two files per run:
 2. `trident_db_backup_<TIMESTAMP>.dump.sha256` — SHA-256 checksum of the
    dump, verified automatically by `restore.sh` before restoring.
 
-`scripts/backup.sh` exits non-zero on any `pg_dump` failure — wrap it in
-whatever scheduler is used (cron, a Kubernetes CronJob, a systemd timer)
-and alert on that scheduler's own failure signal. No scheduler is wired up
-yet; see §5.
+`scripts/backup.sh` exits non-zero on any `pg_dump` failure. It is the only
+backup script (the former `scripts/db-backup.sh` was removed). Optional
+environment, all off by default:
+
+| Variable | Effect |
+|---|---|
+| `BACKUP_ENCRYPTION_PASSPHRASE` | Encrypts the dump with AES-256-CBC (PBKDF2) via `openssl`; the artifact becomes `trident_db_backup_<TIMESTAMP>.dump.enc` and the plaintext dump is removed. |
+| `BACKUP_S3_URI` | e.g. `s3://bucket/trident`. Copies the artifact and its checksum off-site with the `aws` CLI (credentials from the usual `AWS_*` variables; `AWS_ENDPOINT_URL` for non-AWS S3-compatible storage). |
+| `BACKUP_RETENTION_DAYS` | Deletes local copies older than this many days (default 30, `0` disables). Retention of the off-site copies belongs to the bucket's lifecycle policy. |
+| `PUSHGATEWAY_URL` | Also pushes the `trident_database_backup_*` metrics to a Pushgateway (a CronJob has no node_exporter textfile collector). |
+
+The metrics `TridentDatabaseBackupFailed` reads
+(`trident_database_backup_last_success_timestamp_seconds`) are written by this
+script in every mode.
+
+### Scheduled job (Kubernetes)
+
+The Helm chart has a backup CronJob, disabled by default because it needs
+object-storage credentials. To enable it, create a Secret (default name
+`trident-backup`) with the keys `BACKUP_S3_URI`, `BACKUP_ENCRYPTION_PASSPHRASE`,
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (and optionally `AWS_DEFAULT_REGION`,
+`AWS_ENDPOINT_URL`), then:
+
+```bash
+helm upgrade --install trident helm/trident \
+  --set backup.enabled=true \
+  --set backup.pushgatewayUrl=http://pushgateway.monitoring:9091
+```
+
+The job runs daily at 02:00 UTC (`backup.schedule`). The chart ships its own
+copy of the script (`helm/trident/files/backup.sh`); `scripts/test-backup-restore.sh`
+fails if it drifts from `scripts/backup.sh`.
 
 ## 4. Restore Procedure
 
 ```bash
 ./scripts/restore.sh ./backups/trident_db_backup_<TIMESTAMP>.dump "$TARGET_DATABASE_URL"
+
+# Encrypted backup, fetched back from off-site storage first:
+aws s3 cp s3://bucket/trident/trident_db_backup_<TIMESTAMP>.dump.enc ./backups/
+aws s3 cp s3://bucket/trident/trident_db_backup_<TIMESTAMP>.dump.enc.sha256 ./backups/
+BACKUP_ENCRYPTION_PASSPHRASE=... ./scripts/restore.sh ./backups/trident_db_backup_<TIMESTAMP>.dump.enc "$TARGET_DATABASE_URL"
 ```
 
 This:
@@ -103,21 +136,29 @@ and cross-check against `trident_indexer_ledger_lag` (see
 converge toward zero rather than staying pinned at a large value, which
 would indicate the restored cursor is stale or wrong.
 
-## 5. What's not yet automated
+## 5. Approach, targets and what is still not covered
 
-- **Scheduling**: `scripts/backup.sh` is not wired to a cron/CronJob/timer
-  yet. Row 2 of `docs/LAUNCH_CHECKLIST.md` requires a restore to have been
-  *performed* end-to-end (done, see §2) before launch; recurring
-  scheduling is a separate follow-up.
-- **Off-host retention**: backups are currently local-disk only via
-  `BACKUP_DIR`. Shipping them to remote/object storage is not implemented
-  here — a host-level disaster (not just a bad migration or accidental
-  `DELETE`) would take the backups with it.
-- **Backup-failure alerting**: nothing pages on a backup job failing yet.
-  Wiring the scheduler's own failure signal into an alert (matching the
-  pattern in `monitoring/alerts.yml`) is a follow-up once scheduling
-  itself exists.
+**Approach chosen (issue #794):** a scheduled logical `pg_dump`, encrypted and
+copied to object storage (§3), as the baseline every deployment can run. It
+is not a replacement for continuous archiving: where the database is managed
+(RDS, Cloud SQL, ...), enable the provider's point-in-time recovery as well
+and treat these dumps as the independent, off-platform copy.
 
+| Target | Value | Status |
+|---|---|---|
+| RPO, dump-based backup | ≤ 24 hours (one `backup.schedule` interval) | by construction |
+| RPO with provider PITR | provider-defined (typically ≤ 5 minutes) | not configured by this repo |
+| RTO | < 15 minutes for the data volume measured in §2 | measured once, locally (§2); not measured from off-site storage |
+
+Not done, and not claimed:
+
+- **WAL archiving / PITR** is not configured by anything in this repository.
+- **A restore drill from the off-site copy** (download, decrypt, restore, validate
+  against a production-shaped dataset) has not been performed; the CronJob has
+  not run against a real environment. `scripts/test-backup-restore.sh` proves
+  the plain backup/restore round trip in CI only.
+- **Off-site retention** is configured on the bucket (lifecycle rule), not by
+  this repository.
 ## 6. Periodic Rehearsal
 
 Re-run the drill in §2 periodically (recommended: before each production

@@ -3,7 +3,7 @@
     "collect": {
       "numberOfRuns": 3,
       "settings": {
-        "configPath": "./explorer/.lighthouse.config.js"
+        "configPath": "./explorer/.lighthouse.config.cjs"
       },
       "url": [
         "http://localhost:3000/",

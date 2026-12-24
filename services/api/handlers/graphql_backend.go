@@ -61,14 +61,28 @@ func (b *GraphQLBackend) ListEvents(ctx context.Context, req ws.EventsQuery) (ws
 		return ws.EventsPage{}, ws.NewBackendError(httputil.INVALID_ARGUMENT, verr.Message)
 	}
 
+	txHash, verr := validation.ValidateTransactionHash("txHash", req.TxHash)
+	if verr != nil {
+		return ws.EventsPage{}, ws.NewBackendError(httputil.INVALID_ARGUMENT, verr.Message)
+	}
+
+	order, verr := validation.ValidateOrder("order", req.Order)
+	if verr != nil {
+		return ws.EventsPage{}, ws.NewBackendError(httputil.INVALID_ARGUMENT, verr.Message)
+	}
+
 	grpcReq := &gen.ListEventsRequest{
-		ContractId: req.ContractID,
-		Topic_0:    req.Topic0,
-		Topic_1:    req.Topic1,
-		Cursor:     pagingToken,
-		Limit:      uint32(req.Limit),
-		Network:    req.Network,
-		EventType:  eventType,
+		ContractId:      req.ContractID,
+		Topic_0:         req.Topic0,
+		Topic_1:         req.Topic1,
+		Topic_2:         req.Topic2,
+		Topic_3:         req.Topic3,
+		TransactionHash: txHash,
+		Order:           eventOrderToProto(order),
+		Cursor:          pagingToken,
+		Limit:           uint32(req.Limit),
+		Network:         req.Network,
+		EventType:       eventType,
 	}
 	if req.LedgerFrom != nil {
 		grpcReq.LedgerFrom = uint64(*req.LedgerFrom)
@@ -191,5 +205,5 @@ func eventToMap(e *EventJSON) map[string]any {
 // backend failure produces the same code on both transports.
 func grpcToBackendError(err error, message string) error {
 	_, code := httputil.GRPCToHTTP(err)
-	return ws.NewBackendError(code, message)
+	return ws.NewBackendError(code, httputil.GRPCClientMessage(err, message))
 }

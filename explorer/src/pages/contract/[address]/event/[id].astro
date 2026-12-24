@@ -14,10 +14,11 @@ import {
 import { eventPath, eventRedirectTarget } from '../../../../lib/event-url';
 import { truncate, stellarExpertBase, tryFormatJson } from '../../../../lib/format';
 import type { Network } from '../../../../lib/types';
+import { NETWORK_COOKIE, resolveNetwork } from '../../../../lib/network';
 
 const { address, id } = Astro.params as { address: string; id: string };
 const rawNetwork = Astro.url.searchParams.get('network');
-const network: Network = rawNetwork === 'mainnet' ? 'mainnet' : 'testnet';
+const network: Network = resolveNetwork(rawNetwork, Astro.cookies.get(NETWORK_COOKIE)?.value);
 
 const expertBase = stellarExpertBase(network);
 const shortAddr = truncate(address);
@@ -65,7 +66,7 @@ const ogDescription = event
   canonical={canonicalUrl}
 >
   <!-- Breadcrumb -->
-  <nav class="text-xs text-gray-500 mb-6 flex items-center gap-1.5 flex-wrap" aria-label="Breadcrumb">
+  <nav class="text-xs text-gray-400 mb-6 flex items-center gap-1.5 flex-wrap" aria-label="Breadcrumb">
     <a href={`/?network=${network}`} class="hover:text-white">Home</a>
     <span>/</span>
     <a href={backHref} class="hover:text-white font-mono" title={address}>
@@ -99,7 +100,7 @@ const ogDescription = event
             >
               {network}
             </span>
-            <span class="text-gray-500 text-xs">
+            <span class="text-gray-400 text-xs">
               Ledger {event.ledger_sequence}
             </span>
           </div>
@@ -111,6 +112,7 @@ const ogDescription = event
         >
           Share ↗
         </button>
+        <span id="share-status" role="status" aria-live="polite" class="text-xs text-indigo-300"></span>
       </div>
 
       <!-- Details card -->
@@ -167,15 +169,13 @@ const ogDescription = event
 </Base>
 
 <script>
+  import { copyWithFeedback } from '../../../../lib/clipboard';
+
   const shareBtn = document.getElementById('share-btn') as HTMLButtonElement | null;
-  if (shareBtn) {
+  const shareStatus = document.getElementById('share-status');
+  if (shareBtn && shareStatus) {
     shareBtn.addEventListener('click', async () => {
-      try {
-        await navigator.clipboard.writeText(window.location.href);
-        const orig = shareBtn.textContent;
-        shareBtn.textContent = 'Link copied!';
-        setTimeout(() => { shareBtn.textContent = orig; }, 1500);
-      } catch { /* clipboard unavailable */ }
+      await copyWithFeedback(window.location.href, shareStatus, 'Link copied');
     });
   }
 </script>

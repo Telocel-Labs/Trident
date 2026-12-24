@@ -121,11 +121,20 @@ export interface QueryEventsParams {
   contractId?: string;
   topic0?: string;
   topic1?: string;
+  topic2?: string;
+  topic3?: string;
+  /** Transaction hash (64 hex characters). */
+  txHash?: string;
   ledgerFrom?: number;
   ledgerTo?: number;
   after?: string;
   limit?: number;
   eventType?: "contract" | "system" | "diagnostic";
+  /**
+   * `"asc"` (oldest first, the default) or `"desc"` (newest first). A cursor is
+   * only valid with the order that produced it.
+   */
+  order?: "asc" | "desc";
 }
 
 export interface GetEventByIdParams {
@@ -336,6 +345,10 @@ export class TridentClient {
         params.limit,
         params.after,
         params.eventType,
+        params.topic2,
+        params.topic3,
+        params.txHash,
+        params.order,
       );
     }
 
@@ -344,6 +357,10 @@ export class TridentClient {
     if (params.contractId) qs.set("contractId", params.contractId);
     if (params.topic0) qs.set("topic0", params.topic0);
     if (params.topic1) qs.set("topic1", params.topic1);
+    if (params.topic2) qs.set("topic2", params.topic2);
+    if (params.topic3) qs.set("topic3", params.topic3);
+    if (params.txHash) qs.set("txHash", params.txHash);
+    if (params.order) qs.set("order", params.order);
     if (params.ledgerFrom !== undefined)
       qs.set("ledgerFrom", String(params.ledgerFrom));
     if (params.ledgerTo !== undefined)

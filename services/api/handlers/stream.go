@@ -59,7 +59,7 @@ func Stream(rdb streamRedisClient) http.HandlerFunc {
 	fanout := newStreamFanout(rdb)
 	return func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		if verr := validation.RejectUnknownParams(q, "contractId", "topic0"); verr != nil {
+		if verr := validation.RejectUnknownParams(q, "contractId", "topic0", "topic2", "topic3"); verr != nil {
 			httputil.WriteErrorCtx(r.Context(), w, http.StatusBadRequest, httputil.INVALID_ARGUMENT, verr.Message)
 			return
 		}
@@ -127,7 +127,7 @@ func Stream(rdb streamRedisClient) http.HandlerFunc {
 			return
 		}
 
-		topic0 := q.Get("topic0")
+		topic0, topic2, topic3 := q.Get("topic0"), q.Get("topic2"), q.Get("topic3")
 		network := middleware.NetworkFromContext(r.Context())
 
 		// write emits one frame under the write deadline. It reports false when
@@ -151,7 +151,8 @@ func Stream(rdb streamRedisClient) http.HandlerFunc {
 			return true
 		}
 		wanted := func(ev sseEvent) bool {
-			return ev.ContractID == contractID && ev.Network == network && (topic0 == "" || ev.Topic0 == topic0)
+			return ev.ContractID == contractID && ev.Network == network &&
+				ev.hasTopic(0, topic0) && ev.hasTopic(2, topic2) && ev.hasTopic(3, topic3)
 		}
 		// Emit SSE id: field so browsers auto-send Last-Event-ID on reconnect.
 		send := func(ev sseEvent) bool {

@@ -173,6 +173,10 @@ type EventsQuery struct {
 	ContractID string
 	Topic0     string
 	Topic1     string
+	Topic2     string
+	Topic3     string
+	TxHash     string
+	Order      string // "asc" (default) or "desc"
 	EventType  string
 	LedgerFrom *int64
 	LedgerTo   *int64
@@ -386,6 +390,10 @@ func gqlResolveEvents(ctx context.Context, backend EventsBackend, op *gqlOperati
 		ContractID: gqlString(op.variables, "contractId"),
 		Topic0:     gqlString(op.variables, "topic0"),
 		Topic1:     gqlString(op.variables, "topic1"),
+		Topic2:     gqlString(op.variables, "topic2"),
+		Topic3:     gqlString(op.variables, "topic3"),
+		TxHash:     gqlString(op.variables, "txHash"),
+		Order:      gqlString(op.variables, "order"),
 		EventType:  gqlString(op.variables, "eventType"),
 		Cursor:     gqlString(op.variables, "cursor"),
 		Network:    network,

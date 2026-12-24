@@ -53,6 +53,23 @@ class TestAsyncQueryEvents:
         assert event.data == {"amount": 100}
 
     @pytest.mark.asyncio
+    async def test_passes_optional_filters(self):
+        client = make_client()
+        resp = make_aiohttp_response(200, LIST_RESPONSE)
+
+        with patch("aiohttp.ClientSession.get", return_value=resp) as mock_get:
+            async with client:
+                await client.query_events(
+                    topic_2="GTO", topic_3="USDC", tx_hash="ab12", order="desc"
+                )
+
+        params = mock_get.call_args.kwargs["params"]
+        assert params["topic2"] == "GTO"
+        assert params["topic3"] == "USDC"
+        assert params["txHash"] == "ab12"
+        assert params["order"] == "desc"
+
+    @pytest.mark.asyncio
     async def test_raises_on_401(self):
         client = make_client()
         error_body = {"error": {"code": "UNAUTHORIZED", "message": "bad key"}}

@@ -190,12 +190,34 @@ paths:
           in: query
           schema:
             type: string
-          description: Filter by primary topic (XDR-encoded)
+          description: >-
+            Filter by the first topic. Topic filters match the decoded value
+            exactly as it appears in the event's topics array.
         - name: topic1
           in: query
           schema:
             type: string
-          description: Filter by secondary topic (XDR-encoded)
+          description: Filter by the second topic, matched like topic0
+        - name: topic2
+          in: query
+          schema:
+            type: string
+          description: >-
+            Filter by the third topic, matched like topic0. An address is given
+            as its strkey (G... or C...), so for a SEP-41 transfer this selects
+            the recipient.
+          example: GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ
+        - name: topic3
+          in: query
+          schema:
+            type: string
+          description: Filter by the fourth topic, matched like topic0
+        - name: txHash
+          in: query
+          schema:
+            type: string
+            pattern: "^[0-9a-fA-F]{64}$"
+          description: Filter by transaction hash (64 hex characters, case-insensitive)
         - name: ledgerFrom
           in: query
           schema:
@@ -246,7 +268,18 @@ paths:
           in: query
           schema:
             type: string
-          description: Opaque pagination cursor from previous response's next_cursor (for next page)
+          description: >-
+            Opaque pagination cursor from previous response's next_cursor (for
+            next page). Only valid with the order it was issued for.
+        - name: order
+          in: query
+          schema:
+            type: string
+            enum: [asc, desc]
+            default: asc
+          description: >-
+            Sort order: asc returns the oldest events first, desc the newest
+            first.
       responses:
         "200":
           description: List of events with pagination metadata
@@ -344,7 +377,17 @@ paths:
           in: query
           schema:
             type: string
-          description: Optional topic filter
+          description: Optional filter on the first topic
+        - name: topic2
+          in: query
+          schema:
+            type: string
+          description: Optional filter on the third topic
+        - name: topic3
+          in: query
+          schema:
+            type: string
+          description: Optional filter on the fourth topic
       responses:
         "200":
           description: Server-Sent Events stream

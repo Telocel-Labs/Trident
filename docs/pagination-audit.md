@@ -21,6 +21,29 @@ silently skips or duplicates rows when events are being written concurrently
 
 **All list endpoints use keyset pagination. No list endpoint uses offset-based pagination.**
 
+### Ordering keys (issue #999)
+
+A keyset cursor is only correct if its columns identify exactly one row.
+Otherwise a page that ends between two tied rows skips the rest of the tie.
+
+| Query | Ordering key | Unique? |
+|---|---|---|
+| `ListEvents` (`crates/api/src/services/events.rs`), serving `GET /v1/events` and GraphQL `events` | `(ledger_sequence, transaction_hash, event_index)` within one network | Yes: natural key, migration 0025. Was `(ledger_sequence, event_index)`, which ties across transactions |
+| `GET /v1/contracts` (`handlers/contracts.go`) | `id` | Yes: primary key |
+| `GET /v1/api-keys` (`handlers/apikeys.go`) | `(created_at, id)` | Yes: `id` breaks ties |
+| `GET /v1/webhooks` (`webhooks.go`) | `(created_at, id)` | Yes: `id` breaks ties |
+| `GET /v1/stats/contracts` (`handlers/stats.go`) | `(event_count, contract_id)` | Yes: one row per contract |
+
+Within a ledger, transactions are ordered by hash, not by the order they were
+applied in: the indexer does not store the application order.
+
+### Sort order (issue #1002)
+
+`GET /v1/events` accepts `order=asc` (default) or `order=desc`. Both use the key
+above; `desc` reverses every column and the keyset comparison, so the two
+directions are exact mirrors and the same indexes serve both. The cursor records
+its direction, and using it with the other one returns `400 INVALID_ARGUMENT`.
+
 ---
 
 ## Cursor Contract

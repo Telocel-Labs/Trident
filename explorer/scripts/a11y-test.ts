@@ -16,6 +16,7 @@ interface A11yResult {
     id: string;
     impact: string;
     nodes: number;
+    targets: string[];
   }>;
 }
 
@@ -41,6 +42,7 @@ async function testPage(browser: any, url: string, name: string) {
           id: v.id,
           impact: v.impact,
           nodes: v.nodes.length,
+          targets: v.nodes.map((n: any) => String(n.target) + ' :: ' + String(n.any?.[0]?.message ?? '')).slice(0, 6),
         })),
       });
     } else {
@@ -56,7 +58,7 @@ async function testPage(browser: any, url: string, name: string) {
     results.push({
       page: name,
       passed: false,
-      violations: [{ id: 'error', impact: 'critical', nodes: 1 }],
+      violations: [{ id: 'error', impact: 'critical', nodes: 1, targets: [] }],
     });
   } finally {
     await page.close();
@@ -108,6 +110,10 @@ async function runTests() {
           );
           Object.entries(byImpact).forEach(([impact, count]) => {
             console.log(`    ${impact}: ${count} violation(s)`);
+          });
+          r.violations.forEach((v) => {
+            console.log(`      - ${v.id} (${v.impact}, ${v.nodes} node(s))`);
+            v.targets.forEach((t) => console.log(`          ${t}`));
           });
         });
       process.exit(1);

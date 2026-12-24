@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/Depo-dev/trident/services/api/cursor"
@@ -91,6 +92,10 @@ func TestGraphQLBackend_ListEvents_PassesFiltersToGRPC(t *testing.T) {
 		ContractID: testContractID,
 		Topic0:     "t0",
 		Topic1:     "t1",
+		Topic2:     "t2",
+		Topic3:     "t3",
+		TxHash:     strings.Repeat("AB", 32),
+		Order:      "desc",
 		LedgerFrom: &from,
 		LedgerTo:   &to,
 		Limit:      25,
@@ -111,6 +116,15 @@ func TestGraphQLBackend_ListEvents_PassesFiltersToGRPC(t *testing.T) {
 	if got.Topic_0 != "t0" || got.Topic_1 != "t1" {
 		t.Errorf("topic filters lost: %+v", got)
 	}
+	if got.Topic_2 != "t2" || got.Topic_3 != "t3" {
+		t.Errorf("topic2/topic3 lost: %+v", got)
+	}
+	if got.TransactionHash != strings.Repeat("ab", 32) {
+		t.Errorf("txHash not forwarded in lowercase: %q", got.TransactionHash)
+	}
+	if got.Order != gen.EventOrder_EVENT_ORDER_DESC {
+		t.Errorf("order lost: %v", got.Order)
+	}
 	if got.Limit != 25 || got.Network != "mainnet" {
 		t.Errorf("limit/network lost: limit=%d network=%q", got.Limit, got.Network)
 	}
@@ -119,6 +133,17 @@ func TestGraphQLBackend_ListEvents_PassesFiltersToGRPC(t *testing.T) {
 	}
 	if got.EventType != "diagnostic" {
 		t.Errorf("eventType lost: %q", got.EventType)
+	}
+}
+
+func TestGraphQLBackend_ListEvents_RejectsBadTxHashAndOrder(t *testing.T) {
+	setEventsClientForTest(t, &gqlFakeEventsClient{})
+
+	for _, req := range []ws.EventsQuery{{TxHash: "abc"}, {Order: "newest"}} {
+		_, err := NewGraphQLBackend(nil).ListEvents(context.Background(), req)
+		if code := backendCode(t, err); code != httputil.INVALID_ARGUMENT {
+			t.Errorf("%+v: code = %s, want INVALID_ARGUMENT", req, code)
+		}
 	}
 }
 

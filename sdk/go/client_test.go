@@ -43,6 +43,13 @@ func TestQueryEvents(t *testing.T) {
 		if r.URL.Query().Get("event_type") != "contract" {
 			t.Errorf("expected event_type query param, got %s", r.URL.Query().Get("event_type"))
 		}
+		for name, want := range map[string]string{
+			"topic2": "GTO", "topic3": "USDC", "txHash": "ab12", "order": "desc",
+		} {
+			if got := r.URL.Query().Get(name); got != want {
+				t.Errorf("expected %s query param %s, got %s", name, want, got)
+			}
+		}
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -57,6 +64,10 @@ func TestQueryEvents(t *testing.T) {
 
 	limit := 50
 	res, err := client.QueryEvents(context.Background(), QueryEventsParams{
+		Topic2:     "GTO",
+		Topic3:     "USDC",
+		TxHash:     "ab12",
+		Order:      "desc",
 		ContractID: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
 		Limit:      limit,
 		EventType:  "contract",

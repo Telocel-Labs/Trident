@@ -4,8 +4,8 @@ import { SorobanEventSchema } from "../index.js";
 
 // GraphQL query for listing events with pagination
 const EVENTS_QUERY = `
-  query GetEvents($contractId: String, $topic0: String, $topic1: String, $fromLedger: Int, $toLedger: Int, $first: Int, $after: String, $eventType: String) {
-    events(contractId: $contractId, topic0: $topic0, topic1: $topic1, fromLedger: $fromLedger, toLedger: $toLedger, first: $first, after: $after, eventType: $eventType) {
+  query GetEvents($contractId: String, $topic0: String, $topic1: String, $fromLedger: Int, $toLedger: Int, $first: Int, $after: String, $eventType: String, $topic2: String, $topic3: String, $txHash: String, $order: String) {
+    events(contractId: $contractId, topic0: $topic0, topic1: $topic1, fromLedger: $fromLedger, toLedger: $toLedger, first: $first, after: $after, eventType: $eventType, topic2: $topic2, topic3: $topic3, txHash: $txHash, order: $order) {
       edges {
         cursor
         node {
@@ -181,6 +181,10 @@ export class GraphQLTransport {
     limit?: number,
     after?: string,
     eventType?: string,
+    topic2?: string,
+    topic3?: string,
+    txHash?: string,
+    order?: string,
   ) {
     const variables: Record<string, unknown> = {};
     if (contractId) variables.contractId = contractId;
@@ -190,6 +194,10 @@ export class GraphQLTransport {
     if (toLedger !== undefined) variables.toLedger = toLedger;
     if (limit !== undefined) variables.first = limit;
     if (eventType) variables.eventType = eventType;
+    if (topic2) variables.topic2 = topic2;
+    if (topic3) variables.topic3 = topic3;
+    if (txHash) variables.txHash = txHash;
+    if (order) variables.order = order;
     if (after) variables.after = after;
 
     const result = await this.request<EventsQueryResult>(EVENTS_QUERY, variables);

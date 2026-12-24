@@ -27,6 +27,24 @@ Soroban events carry two distinct payloads:
 
 Trident filters subscriptions against topics only. The data payload is always returned as-decoded.
 
+#### Filtering by topic position
+
+`GET /v1/events` accepts `topic0` to `topic3`, one per position. All four match
+the same way: the value must equal the decoded string at that position of the
+event's `topics` array. Filters combine with AND, and an event with no topic at
+a filtered position does not match.
+
+An address topic is decoded to its strkey, so filter with the strkey rather than
+base64 XDR. A SEP-41 `transfer` has the topics `["transfer", from, to]`, so every
+transfer *to* an address is:
+
+```
+GET /v1/events?contractId=C...&topic0=transfer&topic2=GDEF...
+```
+
+`topic2` and `topic3` are also accepted by `GET /v1/events/stream` and the
+GraphQL `contractEvents` subscription.
+
 ## XDR-to-JSON Decoding
 
 Trident decodes all `ScVal` types to their natural JSON equivalents:

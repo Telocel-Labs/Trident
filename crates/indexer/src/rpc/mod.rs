@@ -530,6 +530,46 @@ fn classify_http_status(status: reqwest::StatusCode) -> &'static str {
     }
 }
 
+/// Number of consecutive identical short pages after which a provider-imposed
+/// page-size cap is assumed.
+const PAGE_CAP_STREAK: u32 = 3;
+
+/// Detects an RPC provider silently capping `getEvents` pages below the
+/// requested `pagination.limit` (issue #674).
+///
+/// A single short page is normal (the scan reached the chain tip), but a
+/// provider that enforces its own maximum returns the *same* short size page
+/// after page, which natural tail pages do not. Each distinct size is
+/// reported once so a persistent cap does not flood the log.
+#[derive(Debug, Default)]
+struct PageCapDetector {
+    last_len: usize,
+    streak: u32,
+    reported: Option<usize>,
+}
+
+impl PageCapDetector {
+    /// Record one page. Returns `Some(len)` exactly when `len` has just been
+    /// confirmed as a suspected provider cap and has not been reported yet.
+    fn observe(&mut self, limit: u32, len: usize) -> Option<usize> {
+        if len == 0 || len >= limit as usize {
+            self.last_len = 0;
+            self.streak = 0;
+            return None;
+        }
+        if len == self.last_len {
+            self.streak += 1;
+        } else {
+            self.last_len = len;
+            self.streak = 1;
+        }
+        if self.streak >= PAGE_CAP_STREAK && self.reported != Some(len) {
+            self.reported = Some(len);
+            return Some(len);
+        }
+        None
+    }
+}
 pub struct RpcClient {
     http: reqwest::Client,
     /// Health scorer for multi-RPC failover with dynamic scoring.
@@ -546,6 +586,9 @@ pub struct RpcClient {
     /// Self-imposed outbound rate limit, shared across every call this
     /// client makes (issue #661).
     rate_limiter: RateLimiter,
+    /// Watches `getEvents` page sizes for a provider-imposed cap below the
+    /// configured `MAX_EVENTS_PER_POLL` (issue #674).
+    page_cap: std::sync::Mutex<PageCapDetector>,
 }
 
 impl RpcClient {
@@ -574,6 +617,7 @@ impl RpcClient {
             endpoints: urls,
             headers,
             rate_limiter: RateLimiter::new(settings.max_calls_per_sec),
+            page_cap: std::sync::Mutex::new(PageCapDetector::default()),
         })
     }
 
@@ -854,6 +898,20 @@ impl RpcClient {
         }
 
         let result = result?;
+        let suspected_cap = self
+            .page_cap
+            .lock()
+            .ok()
+            .and_then(|mut d| d.observe(limit, result.events.len()));
+        if let Some(cap) = suspected_cap {
+            tracing::warn!(
+                requested_limit = limit,
+                returned = cap,
+                "getEvents returned the same short page of {cap} events {PAGE_CAP_STREAK} times in a row \
+                 while {limit} were requested; the RPC provider is probably enforcing its own page-size \
+                 cap. Lower MAX_EVENTS_PER_POLL to {cap} to match it"
+            );
+        }
         Ok(EventsPage {
             events: result.events,
             latest_ledger: result.latest_ledger,
@@ -958,6 +1016,30 @@ mod tests {
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    #[test]
+    fn page_cap_detector_flags_repeated_short_pages_once() {
+        let mut d = PageCapDetector::default();
+        assert_eq!(d.observe(1000, 200), None);
+        assert_eq!(d.observe(1000, 200), None);
+        assert_eq!(d.observe(1000, 200), Some(200));
+        // Already reported for this size.
+        assert_eq!(d.observe(1000, 200), None);
+    }
+
+    #[test]
+    fn page_cap_detector_ignores_full_empty_and_varying_pages() {
+        let mut d = PageCapDetector::default();
+        for len in [37usize, 12, 90, 5, 61] {
+            assert_eq!(d.observe(1000, len), None);
+        }
+        assert_eq!(d.observe(1000, 0), None);
+        assert_eq!(d.observe(1000, 1000), None);
+        // A full page resets any streak.
+        d.observe(1000, 200);
+        d.observe(1000, 200);
+        d.observe(1000, 1000);
+        assert_eq!(d.observe(1000, 200), None);
+    }
     fn fast_timeout_settings() -> RpcHttpSettings {
         RpcHttpSettings {
             connect_timeout: Duration::from_millis(300),

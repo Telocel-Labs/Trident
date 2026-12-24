@@ -58,11 +58,15 @@ type Query {
     contractId: String
     topic0: String
     topic1: String
+    topic2: String
+    topic3: String
+    txHash: String
     eventType: String
     ledgerFrom: Int
     ledgerTo: Int
     cursor: String
     limit: Int = 50
+    order: String = "asc"
   ): EventPage!
 
   """Fetch one event by id. Null when no such event exists."""
@@ -78,9 +82,10 @@ type Query {
 
 type Subscription {
   """
-  Live events for one contract, optionally filtered to a single topic0.
+  Live events for one contract, optionally filtered by topic value. Every
+  filter given must match.
   """
-  contractEvents(contractId: String!, topic0: String): Event!
+  contractEvents(contractId: String!, topic0: String, topic2: String, topic3: String): Event!
 }
 `
 

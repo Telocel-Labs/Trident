@@ -53,7 +53,7 @@ pub use openapi_models_gen::OpenApiModels as OpenAPIModels;
 pub use retry::RetryConfig;
 pub use subscription::Subscription;
 pub use types::{
-    ContractStats, ContractStatsQuery, ContractStatsResponse, EventType, HealthChecks,
+    ContractStats, ContractStatsQuery, ContractStatsResponse, EventOrder, EventType, HealthChecks,
     HealthResponse, IndexerStatsResponse, Network, PaginatedEvents, QueryParams, SorobanEvent,
     TridentConfig,
 };

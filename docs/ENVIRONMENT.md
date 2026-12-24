@@ -35,6 +35,8 @@ description is accurate. Keep this file honest by hand.
 | `TESTNET_LEDGER_SPAN` | Optional (test-only) | `400` | Testnet correctness suite | Ledger span to verify. Public testnet retains only a rolling window (~120k ledgers), so a very large span fails as out-of-range. |
 | `REQUIRE_TESTNET_CORRECTNESS` | Optional (test-only) | unset | Testnet correctness suite | When set, a missing `TESTNET_RPC_URL` is a hard test failure instead of a silent skip, so the scheduled job cannot report green without testing. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | Optional | empty (tracing disabled) | indexer, grpc-api, go-api | OTLP gRPC endpoint for distributed tracing (issue #81). |
+| `OTEL_EXPORTER_OTLP_INSECURE` | Optional | `false` | indexer, grpc-api | Set to `true` or `1` to export traces over plaintext instead of TLS (e.g. a local collector sidecar in development). Traces include request paths, contract ids and key ids, so leave it unset in production (issue #762). |
+| `OTEL_EXPORTER_OTLP_HEADERS` | Optional | empty | indexer, grpc-api | Standard OpenTelemetry variable (`key=value` pairs, comma separated) read by the OTLP exporter for collector authentication headers. |
 | `OTEL_SAMPLING_RATIO` | Optional | `0.1` | indexer, grpc-api, go-api | Fraction of traces sampled. |
 | `TOKIO_CONSOLE_ENABLED` | Optional | `false` | indexer | Enables `tokio-console` diagnostics (only takes effect when built with the `tokio-console` cargo feature). |
 

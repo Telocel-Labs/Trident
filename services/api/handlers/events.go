@@ -59,7 +59,8 @@ func SetEventsClient(client gen.EventsClient) {
 // one must change the gRPC request: a filter that is accepted but not forwarded
 // returns unfiltered data with a 200 (issue #950).
 var listEventsQueryParams = []string{
-	"limit", "ledgerFrom", "ledgerTo", "from", "to", "contractId", "cursor", "event_type", "topic0", "topic1",
+	"limit", "ledgerFrom", "ledgerTo", "from", "to", "contractId", "cursor",
+	"event_type", "topic0", "topic1", "topic2", "topic3", "txHash", "order",
 }
 
 // timeRangeToLedgerRange translates a [from, to) timestamp window into an
@@ -138,6 +139,18 @@ func ListEvents(pool eventsRowQuerier) http.HandlerFunc {
 			return
 		}
 
+		txHash, verr := validation.ValidateTransactionHash("txHash", q.Get("txHash"))
+		if verr != nil {
+			httputil.WriteErrorCtx(r.Context(), w, http.StatusBadRequest, httputil.INVALID_ARGUMENT, verr.Message)
+			return
+		}
+
+		order, verr := validation.ValidateOrder("order", q.Get("order"))
+		if verr != nil {
+			httputil.WriteErrorCtx(r.Context(), w, http.StatusBadRequest, httputil.INVALID_ARGUMENT, verr.Message)
+			return
+		}
+
 		if eventsClient == nil {
 			httputil.WriteErrorCtx(r.Context(), w, http.StatusServiceUnavailable, httputil.INTERNAL, "gRPC backend unavailable")
 			return
@@ -180,13 +193,17 @@ func ListEvents(pool eventsRowQuerier) http.HandlerFunc {
 		}
 
 		grpcReq := &gen.ListEventsRequest{
-			ContractId: params.ContractID,
-			Topic_0:    q.Get("topic0"),
-			Topic_1:    q.Get("topic1"),
-			Cursor:     pagingToken,
-			Limit:      uint32(params.Limit),
-			Network:    network,
-			EventType:  params.EventType,
+			ContractId:      params.ContractID,
+			Topic_0:         q.Get("topic0"),
+			Topic_1:         q.Get("topic1"),
+			Topic_2:         q.Get("topic2"),
+			Topic_3:         q.Get("topic3"),
+			TransactionHash: txHash,
+			Order:           eventOrderToProto(order),
+			Cursor:          pagingToken,
+			Limit:           uint32(params.Limit),
+			Network:         network,
+			EventType:       params.EventType,
 		}
 
 		if ledgerFrom != nil {
@@ -267,6 +284,14 @@ func GetEvent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"event": protoEventToJSON(event),
 	})
+}
+
+// eventOrderToProto maps a value from validation.ValidateOrder to its wire enum.
+func eventOrderToProto(order string) gen.EventOrder {
+	if order == validation.OrderDesc {
+		return gen.EventOrder_EVENT_ORDER_DESC
+	}
+	return gen.EventOrder_EVENT_ORDER_ASC
 }
 
 // protoEventToJSON converts a proto Event to EventJSON

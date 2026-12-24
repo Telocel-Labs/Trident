@@ -128,10 +128,14 @@ queryEvents(params: QueryEventsParams): Promise<PaginatedEvents>
 | `contractId` | `string` |          | Filter by Stellar contract address (C… strkey, 56 chars).                  |
 | `topic0`     | `string` |          | Filter by the first event topic (e.g. `"transfer"`, `"mint"`).             |
 | `topic1`     | `string` |          | Filter by the second event topic.                                           |
+| `topic2`     | `string` |          | Filter by the third event topic (e.g. the recipient of a SEP-41 transfer).  |
+| `topic3`     | `string` |          | Filter by the fourth event topic.                                           |
+| `txHash`     | `string` |          | Filter by transaction hash (64 hex characters).                             |
 | `ledgerFrom` | `number` |          | Only return events from this ledger sequence onward (inclusive).            |
 | `ledgerTo`   | `number` |          | Only return events up to and including this ledger sequence.                |
 | `after`      | `string` |          | Pagination cursor from a previous response's `cursor` field.               |
 | `limit`      | `number` |          | Maximum events per page. Must be 1–200. Server default: 50.                 |
+| `order`      | `"asc" \| "desc"` |  | Oldest first (default) or newest first. A cursor only works with the order that produced it. |
 
 **Returns:** `Promise<PaginatedEvents>`
 

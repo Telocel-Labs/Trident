@@ -7,6 +7,7 @@
  */
 
 import { performance } from 'perf_hooks';
+import { existsSync, readFileSync, writeFileSync } from 'fs';
 
 interface PerfResult {
   route: string;
@@ -24,6 +25,20 @@ const args = process.argv.slice(2);
 const apiUrl = args[args.indexOf('--api-url') + 1] || 'https://api.testnet.trident.dev';
 const apiKey = args[args.indexOf('--api-key') + 1] || '';
 const testContractId = args[args.indexOf('--contract-id') + 1] || 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4';
+
+const DEFAULT_BASELINE = 'perf-baseline.json';
+const REGRESSION_TOLERANCE = 0.1; // PERFORMANCE_BUDGET.md: > 10% regression fails
+
+// Optional value of a flag: undefined if the flag is absent, the default when
+// it is given without a value.
+function optionalFlag(name: string): string | undefined {
+  const i = args.indexOf(name);
+  if (i === -1) return undefined;
+  const next = args[i + 1];
+  return next && !next.startsWith('--') ? next : DEFAULT_BASELINE;
+}
+const writeBaselinePath = optionalFlag('--write-baseline');
+const baselinePath = optionalFlag('--baseline') ?? (existsSync(DEFAULT_BASELINE) ? DEFAULT_BASELINE : undefined);
 
 async function time(label: string, fn: () => Promise<any>): Promise<number> {
   const start = performance.now();
@@ -127,6 +142,31 @@ async function runTests() {
   const symbol = passed === total ? '✅' : '⚠️ ';
   console.log(`${symbol} ${passed}/${total} budgets met\n`);
 
+  const key = (r: PerfResult) => `${r.route}/${r.metric}`;
+
+  if (writeBaselinePath) {
+    const baseline: Record<string, number> = {};
+    results.forEach((r) => {
+      baseline[key(r)] = Number(r.value.toFixed(2));
+    });
+    writeFileSync(writeBaselinePath, JSON.stringify(baseline, null, 2) + '\n');
+    console.log(`Baseline written to ${writeBaselinePath}`);
+  }
+
+  let regressed = 0;
+  if (baselinePath && !writeBaselinePath) {
+    const baseline: Record<string, number> = JSON.parse(readFileSync(baselinePath, 'utf8'));
+    console.log(`Comparing against baseline ${baselinePath} (tolerance ${REGRESSION_TOLERANCE * 100}%)`);
+    results.forEach((r) => {
+      const prev = baseline[key(r)];
+      if (prev === undefined) return;
+      if (r.value > prev * (1 + REGRESSION_TOLERANCE)) {
+        regressed++;
+        console.log(`  - ${key(r)}: ${r.value.toFixed(2)}${r.unit} vs baseline ${prev}${r.unit} (regression > ${REGRESSION_TOLERANCE * 100}%)`);
+      }
+    });
+  }
+
   if (passed < total) {
     console.log('Failed budgets:');
     results
@@ -135,7 +175,9 @@ async function runTests() {
         const over = r.value - r.budget;
         console.log(`  - ${r.route}/${r.metric}: ${over.toFixed(2)}${r.unit} over budget`);
       });
-    process.exit(1);
+  }
+  if (passed < total || regressed > 0) {
+    process.exitCode = 1;
   }
 }
 

@@ -238,6 +238,42 @@ describe("TridentApiError", () => {
   });
 });
 
+// ── topic2, topic3, txHash and order URL params (#1000, #1001, #1002) ─────────
+
+describe("queryEvents topic2, topic3, txHash and order params", () => {
+  let fetchMock: ReturnType<typeof vi.fn>;
+  let client: TridentClient;
+
+  beforeEach(() => {
+    fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ events: [], next_cursor: null, has_more: false }), {
+        status: 200,
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    client = new TridentClient({ apiUrl: "https://api.example.com", apiKey: "k", network: "testnet" });
+  });
+
+  it("sends each one when provided", async () => {
+    await client.queryEvents({ topic2: "GTO", topic3: "USDC", txHash: "ab12", order: "desc" });
+
+    const query = new URL(String(fetchMock.mock.calls[0][0])).searchParams;
+    expect(query.get("topic2")).toBe("GTO");
+    expect(query.get("topic3")).toBe("USDC");
+    expect(query.get("txHash")).toBe("ab12");
+    expect(query.get("order")).toBe("desc");
+  });
+
+  it("omits them when not provided", async () => {
+    await client.queryEvents({});
+
+    const query = new URL(String(fetchMock.mock.calls[0][0])).searchParams;
+    for (const name of ["topic2", "topic3", "txHash", "order"]) {
+      expect(query.has(name)).toBe(false);
+    }
+  });
+});
+
 // ── event_type URL param (#157) ───────────────────────────────────────────────
 
 describe("queryEvents event_type param", () => {

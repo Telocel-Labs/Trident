@@ -1445,10 +1445,19 @@ export interface operations {
                  * @example CA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ
                  */
                 contractId?: string;
-                /** @description Filter by primary topic (XDR-encoded) */
+                /** @description Filter by the first topic. Topic filters match the decoded value exactly as it appears in the event's topics array. */
                 topic0?: string;
-                /** @description Filter by secondary topic (XDR-encoded) */
+                /** @description Filter by the second topic, matched like topic0 */
                 topic1?: string;
+                /**
+                 * @description Filter by the third topic, matched like topic0. An address is given as its strkey (G... or C...), so for a SEP-41 transfer this selects the recipient.
+                 * @example GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ
+                 */
+                topic2?: string;
+                /** @description Filter by the fourth topic, matched like topic0 */
+                topic3?: string;
+                /** @description Filter by transaction hash (64 hex characters, case-insensitive) */
+                txHash?: string;
                 /** @description Lower bound of ledger range (inclusive) */
                 ledgerFrom?: number;
                 /** @description Upper bound of ledger range (inclusive) */
@@ -1457,8 +1466,10 @@ export interface operations {
                 event_type?: "contract" | "system" | "diagnostic";
                 /** @description Maximum number of events to return */
                 limit?: number;
-                /** @description Opaque pagination cursor from previous response's next_cursor (for next page) */
+                /** @description Opaque pagination cursor from previous response's next_cursor (for next page). Only valid with the order it was issued for. */
                 cursor?: string;
+                /** @description Sort order: asc returns the oldest events first, desc the newest first. */
+                order?: "asc" | "desc";
             };
             header?: never;
             path?: never;
@@ -1535,8 +1546,12 @@ export interface operations {
             query: {
                 /** @description Contract to subscribe to */
                 contractId: string;
-                /** @description Optional topic filter */
+                /** @description Optional filter on the first topic */
                 topic0?: string;
+                /** @description Optional filter on the third topic */
+                topic2?: string;
+                /** @description Optional filter on the fourth topic */
+                topic3?: string;
             };
             header?: never;
             path?: never;

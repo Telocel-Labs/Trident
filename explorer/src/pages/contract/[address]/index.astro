@@ -14,10 +14,11 @@ import {
   type ErrorState,
 } from '../../../lib/errors';
 import type { Network, SorobanEvent } from '../../../lib/types';
+import { NETWORK_COOKIE, resolveNetwork } from '../../../lib/network';
 
 const { address } = Astro.params as { address: string };
 const rawNetwork = Astro.url.searchParams.get('network');
-const network: Network = rawNetwork === 'mainnet' ? 'mainnet' : 'testnet';
+const network: Network = resolveNetwork(rawNetwork, Astro.cookies.get(NETWORK_COOKIE)?.value);
 const topic0Filter = Astro.url.searchParams.get('topic0') ?? '';
 const ledgerFrom = Astro.url.searchParams.get('ledgerFrom') ?? '';
 const ledgerTo = Astro.url.searchParams.get('ledgerTo') ?? '';
@@ -119,7 +120,7 @@ function filterUrl(overrides: Record<string, string>): string {
   ogDescription={ogDescription}
 >
   <!-- Breadcrumb -->
-  <nav class="text-xs text-gray-500 mb-6 flex items-center gap-1.5" aria-label="Breadcrumb">
+  <nav class="text-xs text-gray-400 mb-6 flex items-center gap-1.5" aria-label="Breadcrumb">
     <a href={`/explorer?network=${network}`} class="hover:text-white">Explorer</a>
     <span>/</span>
     <span class="text-gray-300 font-mono" title={address}>{shortAddr}</span>
@@ -159,6 +160,7 @@ function filterUrl(overrides: Record<string, string>): string {
     >
       Copy address
     </button>
+    <span id="copy-status" role="status" aria-live="polite" class="text-xs text-indigo-300 sm:max-w-56"></span>
   </div>
 
   <!-- Live stream status -->
@@ -267,7 +269,7 @@ function filterUrl(overrides: Record<string, string>): string {
                 class="hover:bg-gray-900/60 cursor-pointer transition-colors"
                 data-href={`/contract/${address}/event/${e.id}?network=${network}`}
               >
-                <td class="px-4 py-3 text-gray-400 whitespace-nowrap text-xs" title={e.ledger_timestamp}>
+                <td class="px-4 py-3 text-gray-400 whitespace-nowrap text-xs" data-ts={e.ledger_timestamp} title={e.ledger_timestamp}>
                   {relativeTime(e.ledger_timestamp)}
                 </td>
                 <td class="px-4 py-3 font-mono text-gray-300 text-xs">
@@ -335,22 +337,26 @@ function filterUrl(overrides: Record<string, string>): string {
 
 <script>
   import '../../../lib/contract-sse';
+  import { startRelativeTimeUpdates } from '../../../lib/relative-time';
+  startRelativeTimeUpdates(document);
 </script>
 
 <script>
+  import { copyWithFeedback } from '../../../lib/clipboard';
   import { INLINE_COPY } from '../../../lib/errors';
 
-  // Copy address button
+  // Copy address button: the shared helper announces the result in #copy-status
+  // and selects the address when the browser refuses to copy.
   const copyBtn = document.getElementById('copy-address') as HTMLButtonElement | null;
-  if (copyBtn) {
+  const copyStatus = document.getElementById('copy-status');
+  if (copyBtn && copyStatus) {
     copyBtn.addEventListener('click', async () => {
-      const addr = copyBtn.dataset.address ?? '';
-      try {
-        await navigator.clipboard.writeText(addr);
-        const orig = copyBtn.textContent;
-        copyBtn.textContent = 'Copied!';
-        setTimeout(() => { copyBtn.textContent = orig; }, 1500);
-      } catch { /* clipboard unavailable */ }
+      await copyWithFeedback(
+        copyBtn.dataset.address ?? '',
+        copyStatus,
+        'Address copied',
+        document.getElementById('contract-address'),
+      );
     });
   }
 

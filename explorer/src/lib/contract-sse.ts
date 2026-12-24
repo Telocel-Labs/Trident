@@ -1,6 +1,6 @@
 import type { Network, StreamedEvent } from './types';
 import { INLINE_COPY } from './errors';
-import { truncate } from './format';
+import { stellarExpertBase, truncate } from './format';
 import { LiveBuffer } from './live-buffer';
 
 /* ------------------------------------------------------------------ *
@@ -130,18 +130,25 @@ function clearNotice(): void {
   if (zone) zone.innerHTML = '';
 }
 
-function liveRowHtml(e: StreamedEvent): string {
+/** Transaction cell: links to Stellar Expert for the current network, like the server-rendered rows. */
+function txCell(hash: string | undefined): string {
+  if (!hash) return '—';
+  return `<a href="${esc(`${stellarExpertBase(network)}/tx/${hash}`)}" target="_blank" rel="noopener noreferrer" class="font-mono text-xs text-gray-400 hover:text-indigo-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 rounded" title="${esc(hash)}">${esc(truncate(hash, 8, 6))}</a>`;
+}
+
+export function liveRowHtml(e: StreamedEvent): string {
+  const ts = e.ledger_timestamp || new Date().toISOString();
   const topics = parseTopics(e.topics);
   const id = e.event_id ?? '';
   const href = `/contract/${encodeURIComponent(e.contract_id || contractId)}/event/${encodeURIComponent(id)}?network=${network}`;
   return `
   <tr data-href="${esc(href)}"
       class="hover:bg-gray-900/60 cursor-pointer transition-colors">
-    <td class="px-4 py-3 text-gray-400 whitespace-nowrap text-xs" title="${esc(e.ledger_timestamp)}">just now</td>
+    <td class="px-4 py-3 text-gray-400 whitespace-nowrap text-xs" data-ts="${esc(ts)}" title="${esc(ts)}">just now</td>
     <td class="px-4 py-3 font-mono text-gray-300 text-xs">${esc(e.ledger_sequence)}</td>
     <td class="px-4 py-3"><span class="px-2 py-0.5 rounded-full text-xs bg-indigo-900/50 text-indigo-300 font-medium">${esc(topics[0] ?? e.event_type)}</span></td>
     <td class="px-4 py-3 font-mono text-gray-400 text-xs truncate max-w-[180px] hidden md:table-cell">${topics[1] ? esc(truncate(topics[1], 12, 8)) : '—'}</td>
-    <td class="px-4 py-3 hidden lg:table-cell font-mono text-xs text-gray-400">${e.transaction_hash ? esc(truncate(e.transaction_hash, 8, 6)) : '—'}</td>
+    <td class="px-4 py-3 hidden lg:table-cell">${txCell(e.transaction_hash)}</td>
     <td class="px-4 py-3 hidden xl:table-cell font-mono text-xs text-gray-500 max-w-[200px] truncate" title="${esc(e.data)}">${e.data ? esc(String(e.data).slice(0, 60)) : '—'}</td>
   </tr>`.trim();
 }

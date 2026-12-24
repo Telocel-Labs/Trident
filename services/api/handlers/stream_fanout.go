@@ -24,7 +24,7 @@ type sseEvent struct {
 	StreamID   string
 	ContractID string
 	Network    string
-	Topic0     string
+	Topics     []string
 	Payload    []byte
 }
 
@@ -50,12 +50,16 @@ func newSSEEvent(msg redis.XMessage) (sseEvent, bool) {
 		StreamID:   msg.ID,
 		ContractID: redisString(values["contract_id"]),
 		Network:    redisString(values["network"]),
+		Topics:     topics,
 		Payload:    payload,
 	}
-	if len(topics) > 0 {
-		ev.Topic0 = topics[0]
-	}
 	return ev, true
+}
+
+// hasTopic reports whether the topic at position equals want. An empty want
+// means the caller is not filtering on that position.
+func (e sseEvent) hasTopic(position int, want string) bool {
+	return want == "" || (position < len(e.Topics) && e.Topics[position] == want)
 }
 
 type sseSubscriber struct {

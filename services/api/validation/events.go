@@ -51,6 +51,20 @@ var uuidV4RE = regexp.MustCompile(
 	`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`,
 )
 
+// transactionHashRE matches a Stellar transaction hash in either case.
+var transactionHashRE = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+
+// Accepted values for the ?order parameter.
+const (
+	OrderAsc  = "asc"
+	OrderDesc = "desc"
+)
+
+var validOrders = map[string]bool{
+	OrderAsc:  true,
+	OrderDesc: true,
+}
+
 // ValidationError carries a structured error to be returned as 400 Bad Request.
 type ValidationError struct {
 	Field   string

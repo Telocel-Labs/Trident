@@ -142,6 +142,31 @@ func ValidateEventType(field, value string) (string, *ValidationError) {
 	return lower, nil
 }
 
+// ValidateTransactionHash checks a transaction hash (64 hex characters) and
+// returns it in lowercase, the form it is stored in. An empty value means "no
+// filter" and is accepted.
+func ValidateTransactionHash(field, value string) (string, *ValidationError) {
+	if value == "" {
+		return "", nil
+	}
+	if !transactionHashRE.MatchString(value) {
+		return "", Errorf(field, "must be a transaction hash (64 hexadecimal characters)")
+	}
+	return strings.ToLower(value), nil
+}
+
+// ValidateOrder checks the sort-order enum, returning OrderAsc when absent.
+func ValidateOrder(field, value string) (string, *ValidationError) {
+	if value == "" {
+		return OrderAsc, nil
+	}
+	lower := strings.ToLower(value)
+	if !validOrders[lower] {
+		return "", Errorf(field, "must be one of: %s", allowedValues(validOrders))
+	}
+	return lower, nil
+}
+
 // ValidateRFC3339 parses a required RFC3339 timestamp parameter.
 func ValidateRFC3339(field, value string) (time.Time, *ValidationError) {
 	if value == "" {

@@ -5,9 +5,10 @@ import { listEvents } from '../../lib/api';
 import { INLINE_COPY } from '../../lib/errors';
 import { truncate, relativeTime } from '../../lib/format';
 import type { Network } from '../../lib/types';
+import { NETWORK_COOKIE, resolveNetwork } from '../../lib/network';
 
 const rawNetwork = Astro.url.searchParams.get('network');
-const network: Network = rawNetwork === 'mainnet' ? 'mainnet' : 'testnet';
+const network: Network = resolveNetwork(rawNetwork, Astro.cookies.get(NETWORK_COOKIE)?.value);
 
 // No-JS search redirect: ?q=C...
 const searchQuery = Astro.url.searchParams.get('q')?.trim();

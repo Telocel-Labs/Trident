@@ -333,6 +333,18 @@ impl TridentClient {
             if let Some(t) = &params.topic_1 {
                 qs.append_pair("topic1", t);
             }
+            if let Some(t) = &params.topic_2 {
+                qs.append_pair("topic2", t);
+            }
+            if let Some(t) = &params.topic_3 {
+                qs.append_pair("topic3", t);
+            }
+            if let Some(h) = &params.tx_hash {
+                qs.append_pair("txHash", h);
+            }
+            if let Some(o) = params.order {
+                qs.append_pair("order", o.as_str());
+            }
             if let Some(l) = params.from_ledger {
                 qs.append_pair("ledgerFrom", &l.to_string());
             }
@@ -723,6 +735,8 @@ mod tests {
     use futures::StreamExt;
     use mockito::Server;
 
+    use crate::types::EventOrder;
+
     fn make_client(base_url: &str) -> TridentClient {
         TridentClient::new(TridentConfig {
             api_url: base_url.to_string(),
@@ -796,6 +810,10 @@ mod tests {
             .match_query(mockito::Matcher::AllOf(vec![
                 mockito::Matcher::UrlEncoded("contractId".into(), "CAAAA".into()),
                 mockito::Matcher::UrlEncoded("topic0".into(), "transfer".into()),
+                mockito::Matcher::UrlEncoded("topic2".into(), "GTO".into()),
+                mockito::Matcher::UrlEncoded("topic3".into(), "USDC".into()),
+                mockito::Matcher::UrlEncoded("txHash".into(), "ab12".into()),
+                mockito::Matcher::UrlEncoded("order".into(), "desc".into()),
             ]))
             .with_status(200)
             .with_header("content-type", "application/json")
@@ -808,6 +826,10 @@ mod tests {
             .query_events(QueryParams {
                 contract_id: Some("CAAAA".into()),
                 topic_0: Some("transfer".into()),
+                topic_2: Some("GTO".into()),
+                topic_3: Some("USDC".into()),
+                tx_hash: Some("ab12".into()),
+                order: Some(EventOrder::Desc),
                 ..Default::default()
             })
             .await

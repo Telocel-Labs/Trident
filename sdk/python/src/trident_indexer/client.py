@@ -82,11 +82,15 @@ class TridentClient:
         *,
         topic_0: Optional[str] = None,
         topic_1: Optional[str] = None,
+        topic_2: Optional[str] = None,
+        topic_3: Optional[str] = None,
         ledger_from: Optional[int] = None,
         ledger_to: Optional[int] = None,
         cursor: Optional[str] = None,
         limit: int = 50,
         event_type: Optional[str] = None,
+        tx_hash: Optional[str] = None,
+        order: Optional[str] = None,
         retry: RetryOverride = None,
     ) -> PaginatedEvents:
         """Query historical Soroban events with optional filtering.
@@ -104,6 +108,14 @@ class TridentClient:
             params["topic0"] = topic_0
         if topic_1:
             params["topic1"] = topic_1
+        if topic_2:
+            params["topic2"] = topic_2
+        if topic_3:
+            params["topic3"] = topic_3
+        if tx_hash:
+            params["txHash"] = tx_hash
+        if order:
+            params["order"] = order
         if ledger_from is not None:
             params["ledgerFrom"] = ledger_from
         if ledger_to is not None:
