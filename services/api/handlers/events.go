@@ -2,6 +2,9 @@ package handlers
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
@@ -12,6 +15,10 @@ import (
 	"github.com/Depo-dev/trident/services/api/middleware"
 	"github.com/Depo-dev/trident/services/api/validation"
 )
+
+// eventRepresentationVersion is bumped whenever EventJSON's shape changes,
+// so a stale cached ETag never matches a differently-shaped response.
+const eventRepresentationVersion = "v1"
 
 // grpcCallTimeout is the per-call deadline applied to all gRPC backend requests.
 const grpcCallTimeout = 10 * time.Second
@@ -196,13 +203,43 @@ func GetEvent(w http.ResponseWriter, r *http.Request) {
 		if statusCode != http.StatusNotFound {
 			msg = "failed to fetch event"
 		}
+		// The event may be indexed a moment later, so a 404 must not be
+		// cached for any meaningful length of time (issue #1011).
+		if statusCode == http.StatusNotFound {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		httputil.WriteErrorCtx(r.Context(), w, statusCode, code, msg)
+		return
+	}
+
+	etag := eventETag(event.Id)
+
+	// An indexed event is immutable once its ledger is final, so a strong
+	// ETag plus a long max-age lets clients/CDNs stop re-fetching it
+	// (issue #1011). The response is scoped to the caller's network (taken
+	// from the API key, not the URL), so it must not be cached by a shared
+	// cache across different keys/networks -- hence "private" rather than
+	// "public".
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Vary", "Accept-Encoding, Authorization")
+
+	if match := r.Header.Get("If-None-Match"); match != "" && match == etag {
+		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"event": protoEventToJSON(event),
 	})
+}
+
+// eventETag derives a strong ETag from the event id and the current
+// representation version, so a change to EventJSON's shape invalidates
+// every previously cached ETag.
+func eventETag(id string) string {
+	sum := sha256.Sum256([]byte(eventRepresentationVersion + ":" + id))
+	return fmt.Sprintf(`"%s"`, hex.EncodeToString(sum[:])[:32])
 }
 
 // eventOrderToProto maps a value from validation.ValidateOrder to its wire enum.

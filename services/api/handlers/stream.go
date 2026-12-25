@@ -23,6 +23,12 @@ const (
 	// (issue #224); the deadline turns a stuck socket into a write error so
 	// the handler returns and cleans up instead of leaking.
 	sseWriteDeadline = 10 * time.Second
+
+	// sseMaxContractsPerConn bounds how many contractId values one SSE
+	// connection may subscribe to (issue #1012). Matches gqlMaxSubsPerConn
+	// (services/api/ws/graphql.go), the equivalent per-connection cap for
+	// GraphQL subscriptions.
+	sseMaxContractsPerConn = 50
 )
 
 // sseHeartbeatInterval is how often an idle stream emits a comment frame. It
@@ -40,13 +46,14 @@ type streamRedisClient interface {
 const eventStreamGapEvent = `event: gap\ndata: {"message":"requested Last-Event-ID is outside the retention window; resuming from oldest available"}\n\n`
 
 // Stream returns an SSE handler that forwards new Redis Stream events for one
-// contract. All connections share one blocking XREAD (see streamFanout), so
-// Redis connection use does not grow with the number of clients, and an idle
-// stream emits a `: ping` comment every sseHeartbeatInterval so proxies do not
-// time it out.
+// or more contracts on a single connection (issue #1012). All connections
+// share one blocking XREAD (see streamFanout), so Redis connection use does
+// not grow with the number of clients, and an idle stream emits a `: ping`
+// comment every sseHeartbeatInterval so proxies do not time it out.
 //
 // Events are limited to the authenticated key's network, and every payload
-// carries the event UUID as `id` (issue #741).
+// carries its own `contractId` (issue #741) so a client subscribed to
+// several contracts can route each event without guessing.
 //
 // It honours the standard SSE Last-Event-ID header (issue #235):
 //   - On first connect: tail the stream from the latest id.
@@ -55,6 +62,11 @@ const eventStreamGapEvent = `event: gap\ndata: {"message":"requested Last-Event-
 //     and resume from the oldest available id.
 //   - Every SSE event includes an `id:` field so the browser automatically sends
 //     Last-Event-ID on reconnect.
+//
+// Resume applies across every subscribed contract: replay re-reads the
+// shared Redis Stream from the resume point and the same `wanted` filter
+// (now a set membership check) is applied, so no subscribed contract is left
+// out of a reconnect's replay.
 func Stream(rdb streamRedisClient) http.HandlerFunc {
 	fanout := newStreamFanout(rdb)
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -64,12 +76,32 @@ func Stream(rdb streamRedisClient) http.HandlerFunc {
 			return
 		}
 
-		// The stream filters server-side on this id, so a malformed one would
-		// otherwise silently match nothing for the life of the connection.
-		contractID := q.Get("contractId")
-		if verr := validation.ValidateRequiredContractID("contractId", contractID); verr != nil {
-			httputil.WriteErrorCtx(r.Context(), w, http.StatusBadRequest, httputil.INVALID_ARGUMENT, verr.Message)
+		// Repeated contractId params subscribe one connection to several
+		// contracts (issue #1012). The stream filters server-side on these
+		// ids, so a malformed one would otherwise silently match nothing for
+		// the life of the connection.
+		contractIDs := q["contractId"]
+		if len(contractIDs) == 0 {
+			httputil.WriteErrorCtx(r.Context(), w, http.StatusBadRequest, httputil.INVALID_ARGUMENT, "contractId is required")
 			return
+		}
+		if len(contractIDs) > sseMaxContractsPerConn {
+			httputil.WriteErrorCtx(r.Context(), w, http.StatusBadRequest, httputil.INVALID_ARGUMENT,
+				fmt.Sprintf("contractId: at most %d contracts may be subscribed per connection", sseMaxContractsPerConn))
+			return
+		}
+		contractIDSet := make(map[string]struct{}, len(contractIDs))
+		for _, id := range contractIDs {
+			if verr := validation.ValidateRequiredContractID("contractId", id); verr != nil {
+				httputil.WriteErrorCtx(r.Context(), w, http.StatusBadRequest, httputil.INVALID_ARGUMENT, verr.Message)
+				return
+			}
+			contractIDSet[id] = struct{}{}
+		}
+		// Used only for log fields below; the actual filter is contractIDSet.
+		contractID := contractIDs[0]
+		if len(contractIDs) > 1 {
+			contractID = fmt.Sprintf("%s (+%d more)", contractID, len(contractIDs)-1)
 		}
 
 		rc := http.NewResponseController(w)
@@ -151,7 +183,10 @@ func Stream(rdb streamRedisClient) http.HandlerFunc {
 			return true
 		}
 		wanted := func(ev sseEvent) bool {
-			return ev.ContractID == contractID && ev.Network == network &&
+			if _, ok := contractIDSet[ev.ContractID]; !ok {
+				return false
+			}
+			return ev.Network == network &&
 				ev.hasTopic(0, topic0) && ev.hasTopic(2, topic2) && ev.hasTopic(3, topic3)
 		}
 		// Emit SSE id: field so browsers auto-send Last-Event-ID on reconnect.

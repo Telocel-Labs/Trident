@@ -213,6 +213,76 @@ func TestGetEvent_ValidUUID_Returns200(t *testing.T) {
 	if body["event"] == nil {
 		t.Error("event not returned in response")
 	}
+
+	if cc := rr.Header().Get("Cache-Control"); cc != "private, max-age=31536000, immutable" {
+		t.Errorf("want long-lived private Cache-Control, got %q", cc)
+	}
+	if etag := rr.Header().Get("ETag"); etag == "" {
+		t.Error("want a non-empty ETag")
+	}
+}
+
+// TestGetEvent_IfNoneMatch_Returns304 verifies a matching If-None-Match
+// short-circuits to 304 with no body (issue #1011).
+func TestGetEvent_IfNoneMatch_Returns304(t *testing.T) {
+	mock := &MockEventsClient{
+		GetEventFunc: func(ctx context.Context, req *gen.GetEventRequest) (*gen.Event, error) {
+			return &gen.Event{
+				Id:         "550e8400-e29b-41d4-a716-446655440000",
+				ContractId: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+				Data:       "{}",
+			}, nil
+		},
+	}
+	handlers.SetEventsClient(mock)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/events/{id}", handlers.GetEvent)
+
+	// First request to learn the ETag the handler assigns.
+	first := httptest.NewRequest(http.MethodGet, "/v1/events/550e8400-e29b-41d4-a716-446655440000", nil)
+	firstRR := httptest.NewRecorder()
+	mux.ServeHTTP(firstRR, first)
+	etag := firstRR.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("expected an ETag on the first response")
+	}
+
+	second := httptest.NewRequest(http.MethodGet, "/v1/events/550e8400-e29b-41d4-a716-446655440000", nil)
+	second.Header.Set("If-None-Match", etag)
+	secondRR := httptest.NewRecorder()
+	mux.ServeHTTP(secondRR, second)
+
+	if secondRR.Code != http.StatusNotModified {
+		t.Errorf("want 304, got %d", secondRR.Code)
+	}
+	if secondRR.Body.Len() != 0 {
+		t.Errorf("want an empty body on 304, got %d bytes", secondRR.Body.Len())
+	}
+}
+
+// TestGetEvent_NotFound_SetsNoStore verifies a 404 is not cacheable, since
+// the event may be indexed a moment later (issue #1011).
+func TestGetEvent_NotFound_SetsNoStore(t *testing.T) {
+	handlers.SetEventsClient(&MockEventsClient{
+		GetEventFunc: func(ctx context.Context, req *gen.GetEventRequest) (*gen.Event, error) {
+			return nil, status.Error(codes.NotFound, "event not found")
+		},
+	})
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/events/{id}", handlers.GetEvent)
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/events/550e8400-e29b-41d4-a716-446655440000", nil)
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("want 404, got %d", rr.Code)
+	}
+	if cc := rr.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("want Cache-Control: no-store on 404, got %q", cc)
+	}
 }
 
 func TestGetEvent_InvalidUUID_Returns400(t *testing.T) {

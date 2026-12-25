@@ -106,7 +106,7 @@ A PR that comes back for revision is one that mixes concerns, doesn't explain th
 
 On the Rust side, `cargo clippy` must pass clean and `cargo fmt` must produce no diff — both enforced in CI with no exceptions. `.unwrap()` is not allowed in non-test code because a panic in the streaming loop means missed events, and missed events are the one thing Trident cannot tolerate. New error variants go in `crates/common`. Public functions and types get doc comments.
 
-On the Go side, `golangci-lint` must pass. Errors are returned and never ignored. Every function doing I/O takes a `context.Context` as its first argument. Error messages returned to developers need to be genuinely useful — not "internal server error" but something that tells them exactly what was wrong and how to fix it.
+On the Go side, `golangci-lint` must pass (config: root `.golangci.yml`, applied to both `services/api` and `sdk/go`) — this includes `gofmt`/`goimports` formatting, enforced as a formatter in CI rather than left to convention. Run `make fmt` to format, or `make fmt-check` to check without writing. Errors are returned and never ignored. Every function doing I/O takes a `context.Context` as its first argument. Error messages returned to developers need to be genuinely useful — not "internal server error" but something that tells them exactly what was wrong and how to fix it.
 
 On the TypeScript side, strict mode is on and `any` is not allowed. The SDK's public interface deserves particular care because renaming anything after v1 is a breaking change requiring a major version bump and migration docs. ESLint and Prettier must be clean.
 

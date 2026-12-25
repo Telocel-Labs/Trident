@@ -1,0 +1,19 @@
+version: "2"
+
+# Applies to every Go module in the repo (services/api, sdk/go):
+# golangci-lint v2 walks up from its working directory to find this file, so
+# one root-level config covers both modules's `golangci-lint run` invocations
+# in .github/workflows/ci.yml, instead of drifting per-module copies.
+linters:
+  default: none
+  enable:
+    - govet
+    - staticcheck
+    - errcheck
+    - ineffassign
+    - unused
+
+formatters:
+  enable:
+    - gofmt
+    - goimports

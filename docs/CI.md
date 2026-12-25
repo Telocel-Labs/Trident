@@ -115,6 +115,28 @@ install / migrate / `sqlx prepare` steps. Formatting is the most common CI
 failure and needs neither the database nor a compiled dependency graph, so it
 now fails in seconds instead of after several minutes of DB setup.
 
+## Go: lint configuration (issue #1013)
+
+`go vet` and `golangci-lint-action@v8` run in both the `go` job
+(`services/api`) and the `sdk-go` job (`sdk/go`), each with
+`working-directory` pointed at its module. Both invocations pick up the same
+root-level `.golangci.yml` (golangci-lint v2 walks up from its working
+directory to find it), so the two modules cannot drift to different rule
+sets.
+
+That config enables `gofmt` and `goimports` as **formatters** (v2's
+formatter mechanism, which `golangci-lint run` checks and fails on, same as
+any other linter — not left to convention or a separate step) plus
+`govet`, `staticcheck`, `errcheck`, `ineffassign`, and `unused`. Before this
+config existed, golangci-lint v2's default linter set did not include
+`gofmt`, so an unformatted file could merge without any CI signal; `gofmt -l
+services/api` listed four such files on `dev` as of this writing, fixed in
+the same PR that added this config.
+
+Locally: `make fmt` formats every Go module in place; `make fmt-check`
+reports unformatted files and exits non-zero without writing, for a
+pre-commit hook or a quick local check before pushing.
+
 ## Docker: built once, per-image cache scopes
 
 `integration.yml`'s `build-images` job builds the four images (Go API, Rust

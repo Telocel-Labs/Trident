@@ -1,4 +1,4 @@
-.PHONY: all dev stop db migrate indexer grpc-api go-api sdk-build test lint lint-openapi help
+.PHONY: all dev stop db migrate indexer grpc-api go-api sdk-build test lint lint-openapi fmt fmt-check help
 
 # Load environment variables from .env if it exists
 ifneq (,$(wildcard .env))
@@ -103,6 +103,19 @@ lint:
 	fi
 	cd sdk/typescript && npm install && npm run lint
 	cd sdk/react && npm install && npm run lint
+
+fmt: ## Format Go code in every Go module (services/api, sdk/go)
+	cd services/api && gofmt -w .
+	cd sdk/go && gofmt -w .
+
+fmt-check: ## Fail if any Go file in services/api or sdk/go is not gofmt-formatted (issue #1013)
+	@unformatted="$$(gofmt -l services/api sdk/go)"; \
+	if [ -n "$$unformatted" ]; then \
+		echo "The following Go files are not gofmt-formatted:"; \
+		echo "$$unformatted"; \
+		echo "Run 'make fmt' to fix."; \
+		exit 1; \
+	fi
 
 lint-openapi: ## Lint the OpenAPI specification
 	@if command -v spectral >/dev/null 2>&1; then \

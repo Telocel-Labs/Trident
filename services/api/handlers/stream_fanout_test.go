@@ -234,3 +234,73 @@ func TestStreamFiltersNetworkAndExposesEventID(t *testing.T) {
 	}
 	t.Fatal("stream ended without the mainnet event")
 }
+
+// TestStreamSubscribesToMultipleContracts verifies a single SSE connection
+// subscribed to several contracts (repeated contractId params, issue #1012)
+// receives events for all of them and none for a contract it didn't ask for.
+func TestStreamSubscribesToMultipleContracts(t *testing.T) {
+	fake := &fakeStreamRedis{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/s", handlers.Stream(fake))
+
+	const contractA = fanoutContractID
+	const contractB = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+	const contractC = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+
+	sc, stop := openSSE(t, mux, "contractId="+contractA+"&contractId="+contractB)
+	defer stop()
+	time.Sleep(100 * time.Millisecond)
+
+	ev := func(contractID, id string) map[string]any {
+		return map[string]any{"contract_id": contractID, "network": "testnet", "topics": `["t"]`, "id": id, "event_id": id}
+	}
+	fake.add(ev(contractA, "evt-a"))
+	fake.add(ev(contractC, "evt-c-unsubscribed"))
+	fake.add(ev(contractB, "evt-b"))
+
+	seen := map[string]bool{}
+	for sc.Scan() {
+		line := sc.Text()
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		if strings.Contains(line, "evt-c-unsubscribed") {
+			t.Fatalf("received an event for an unsubscribed contract: %s", line)
+		}
+		if strings.Contains(line, `"id":"evt-a"`) {
+			seen["a"] = true
+		}
+		if strings.Contains(line, `"id":"evt-b"`) {
+			seen["b"] = true
+		}
+		if seen["a"] && seen["b"] {
+			return
+		}
+	}
+	t.Fatalf("stream ended before receiving events for both subscribed contracts: %+v", seen)
+}
+
+// TestStreamTooManyContractsRejected verifies exceeding the per-connection
+// contract cap is a 400, not a connection that silently subscribes to only
+// some of the requested contracts (issue #1012).
+func TestStreamTooManyContractsRejected(t *testing.T) {
+	query := ""
+	for i := 0; i <= 50; i++ { // one over sseMaxContractsPerConn
+		if i > 0 {
+			query += "&"
+		}
+		query += fmt.Sprintf("contractId=CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%d", i%10)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/events/stream?"+query, nil)
+	rec := httptest.NewRecorder()
+
+	handlers.Stream(nil)(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status: got %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+	if !strings.Contains(rec.Body.String(), "contractId") {
+		t.Fatalf("error body = %q, want it to mention contractId", rec.Body.String())
+	}
+}

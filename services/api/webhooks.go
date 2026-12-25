@@ -250,10 +250,14 @@ func startWebhookWorker(ctx context.Context, db *sql.DB, redisClient *redis.Clie
 	// queue entries.
 	resumePendingWebhookRetries(ctx, db)
 
-	// Webhook worker now pulls from the database queue instead of Redis stream.
-	// Redis is used only as a wake-up signal. This ensures events are never
-	// lost due to stream trimming (issue: webhook delivery depends on Redis
-	// stream retention).
+	// Webhook worker pulls from the database queue instead of the Redis
+	// stream (#967), polled on a fixed ticker rather than woken by a Redis
+	// signal — no wake-up signal is implemented. This ensures events are
+	// never lost due to stream trimming (issue: webhook delivery depends on
+	// Redis stream retention). redisClient is still passed through to
+	// deliverToSubscriptions, where it coordinates per-subscription delivery
+	// slots (waitForSubscriptionSlot/releaseSubscriptionSlot, issue #746) —
+	// a different purpose from queue dequeue, not a vestige of it.
 	go func() {
 		ticker := time.NewTicker(500 * time.Millisecond) // Poll every 500ms
 		defer ticker.Stop()
